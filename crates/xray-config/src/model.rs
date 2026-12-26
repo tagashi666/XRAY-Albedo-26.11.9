@@ -1040,6 +1040,9 @@ pub struct HttpInboundSettings {
     /// The accounts `Proxy-Authorization: Basic` must name; none admits
     /// every request.
     pub accounts: xray_proxy::inbound::HttpInboundAccounts,
+    /// Xray's `allowTransparent`: plain requests with an origin-form target
+    /// are forwarded using the `Host` header. Without it they get the 400.
+    pub allow_transparent: bool,
 }
 
 /// SOCKS5 inbound settings.
@@ -1047,8 +1050,8 @@ pub struct HttpInboundSettings {
 pub struct SocksInboundSettings {
     pub auth: xray_proxy::inbound::SocksInboundAuth,
     /// Accept `UDP ASSOCIATE`. When false the request is refused with
-    /// `REP = 0x07`, as Xray-core does for `"udp": false`. The parser keeps an
-    /// absent `udp` enabled, unlike Xray-core, which reads it as false.
+    /// `REP = 0x07`, as Xray-core does for `"udp": false` or an absent/`null`
+    /// `udp`, which read as false.
     pub udp: bool,
     /// `ip`: where the `UDP ASSOCIATE` relay binds and where its reply sends
     /// the client. When unset, the local IP of the client's TCP connection.
@@ -1056,12 +1059,12 @@ pub struct SocksInboundSettings {
 }
 
 impl Default for SocksInboundSettings {
-    /// No authentication, UDP enabled: what the parser builds when `settings`
-    /// or its `auth` and `udp` fields are absent.
+    /// No authentication, UDP disabled: what the parser builds when `settings`
+    /// or its `auth` and `udp` fields are absent, as Xray-core reads them.
     fn default() -> Self {
         Self {
             auth: xray_proxy::inbound::SocksInboundAuth::NoAuth,
-            udp: true,
+            udp: false,
             udp_address: None,
         }
     }
@@ -1585,10 +1588,13 @@ pub const fn xdrive_default_xmux(connections: i32) -> XhttpXmuxSettings {
 }
 
 /// Xray `loopback` outbound settings. The handler never dials: it routes the
-/// connection again, as if it came from an inbound tagged `inbound_tag`.
+/// connection again, as if it came from an inbound tagged `inbound_tag`,
+/// with its own optional `sniffing` applied before routing again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoopbackOutboundSettings {
     pub inbound_tag: String,
+    /// Xray's loopback `sniffing`: `None` unless enabled.
+    pub sniffing: Option<InboundSniffingConfig>,
 }
 
 /// Xray `blackhole` outbound settings. The handler never dials: TCP sessions

@@ -33,6 +33,196 @@ const THROUGH_LOOPBACK: &str = r#"[
     {"inboundTag": ["again"], "outboundTag": "direct"}
 ]"#;
 
+fn tls_record_with_sni(host: &str) -> Vec<u8> {
+    let handshake = tls_client_hello_handshake_with_sni(host);
+    let mut record = vec![
+        0x16,
+        0x03,
+        0x01,
+        ((handshake.len() >> 8) & 0xff) as u8,
+        (handshake.len() & 0xff) as u8,
+    ];
+    record.extend_from_slice(&handshake);
+    record
+}
+
+async fn sniffing_loopback_config(sniffing: &str, rules: &str, dns: &str) -> Core {
+    let raw = format!(
+        r#"{{
+        "inbounds": [{SOCKS_IN}],
+        "outbounds": [
+            {{"tag": "block", "protocol": "blackhole"}},
+            {{"tag": "lb", "protocol": "loopback",
+              "settings": {{"inboundTag": "again", "sniffing": {sniffing}}}}},
+            {{"tag": "direct", "protocol": "freedom"}}
+        ],
+        "dns": {dns},
+        "routing": {{"rules": {rules}}}
+    }}"#
+    );
+    let config = parse_xray_json(&raw)
+        .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics))
+        .config;
+    let mut core = Core::new(config).unwrap();
+    core.start().await.unwrap();
+    core
+}
+
+#[tokio::test]
+async fn socks_tcp_loopback_sniffing_routes_by_protocol_and_preserves_bytes() {
+    let (echo, echo_handle) = spawn_echo_server().await;
+    // No sniffing on the inbound: only the loopback's own sniffing sees the
+    // flow. A SOCKS client waits for CONNECT success before sending hello.
+    let mut core = sniffing_loopback_config(
+        r#"{"enabled": true, "destOverride": ["tls"], "routeOnly": true}"#,
+        r#"[
+            {"inboundTag": ["socks-in"], "outboundTag": "lb"},
+            {"inboundTag": ["again"], "protocol": ["tls"], "outboundTag": "direct"},
+            {"inboundTag": ["again"], "outboundTag": "block"}
+        ]"#,
+        r#"{"hosts": {}}"#,
+    )
+    .await;
+    let mut client = TcpStream::connect(core.inbound_addr(Some("socks-in")).unwrap())
+        .await
+        .unwrap();
+    socks5_connect(&mut client, echo).await;
+    let hello = tls_record_with_sni("loopback.example");
+    client.write_all(&hello).await.unwrap();
+    let mut echoed = vec![0; hello.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut echoed))
+        .await
+        .expect("the loopback sniffed and forwarded the hello")
+        .unwrap();
+    assert_eq!(echoed, hello);
+    let snapshot = core.connection_snapshot();
+    assert_eq!(snapshot.connections.len(), 1);
+    assert_eq!(
+        snapshot.connections[0].outbound_tag.as_deref(),
+        Some("direct")
+    );
+    drop(client);
+    core.stop().await.unwrap();
+    echo_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn socks_tcp_loopback_sniffing_overrides_the_dial_target_when_not_route_only() {
+    let (echo, echo_handle) = spawn_echo_server().await;
+    let mut core = sniffing_loopback_config(
+        r#"{"enabled": true, "destOverride": ["tls"], "routeOnly": false}"#,
+        r#"[
+            {"inboundTag": ["socks-in"], "outboundTag": "lb"},
+            {"inboundTag": ["again"], "domain": ["full:loopback.example"], "outboundTag": "direct"},
+            {"inboundTag": ["again"], "outboundTag": "block"}
+        ]"#,
+        r#"{"hosts": {"loopback.example": "127.0.0.1"}}"#,
+    )
+    .await;
+    let mut client = TcpStream::connect(core.inbound_addr(Some("socks-in")).unwrap())
+        .await
+        .unwrap();
+    let unreachable = SocketAddr::from(([192, 0, 2, 1], echo.port()));
+    socks5_connect(&mut client, unreachable).await;
+    let hello = tls_record_with_sni("loopback.example");
+    client.write_all(&hello).await.unwrap();
+    let mut echoed = vec![0; hello.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut echoed))
+        .await
+        .expect("the sniffed domain replaced the dial target")
+        .unwrap();
+    assert_eq!(echoed, hello);
+    drop(client);
+    core.stop().await.unwrap();
+    echo_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn socks_udp_loopback_sniffing_routes_quic_sni_and_preserves_datagram() {
+    let (echo, echo_handle) = spawn_udp_echo_server().await;
+    let mut core = sniffing_loopback_config(
+        r#"{"enabled": true, "destOverride": ["quic"], "routeOnly": true}"#,
+        r#"[
+            {"inboundTag": ["socks-in"], "outboundTag": "lb"},
+            {"inboundTag": ["again"], "domain": ["full:quic.example"], "outboundTag": "direct"},
+            {"inboundTag": ["again"], "outboundTag": "block"}
+        ]"#,
+        r#"{"hosts": {}}"#,
+    )
+    .await;
+    let mut control = TcpStream::connect(core.inbound_addr(Some("socks-in")).unwrap())
+        .await
+        .unwrap();
+    let relay = socks5_udp_associate(&mut control).await;
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = Target::new(
+        RoutingTargetAddr::Ip(echo.ip()),
+        echo.port(),
+        RoutingNetwork::Udp,
+    );
+    let payload = quic_initial_packet_with_sni("quic.example");
+    let request = encode_socks5_udp_datagram(&target, &payload).unwrap();
+    client.send_to(&request, relay).await.unwrap();
+    let mut response = vec![0; 4096];
+    let (len, _) = timeout(Duration::from_secs(5), client.recv_from(&mut response))
+        .await
+        .expect("the loopback sniffed the QUIC SNI")
+        .unwrap();
+    let response = parse_socks5_udp_datagram(&response[..len]).unwrap();
+    assert_eq!(&response.payload[..], &payload[..]);
+    let snapshot = core.connection_snapshot();
+    assert_eq!(snapshot.connections.len(), 1);
+    assert_eq!(
+        snapshot.connections[0].outbound_tag.as_deref(),
+        Some("direct")
+    );
+    drop(client);
+    drop(control);
+    core.stop().await.unwrap();
+    echo_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn tun_tcp_loopback_sniffing_routes_by_tls_and_preserves_bytes() {
+    let (echo, echo_handle) = spawn_echo_server().await;
+    let raw = r#"{
+        "inbounds": [{"tag": "tun-in", "protocol": "tun"}],
+        "outbounds": [
+            {"tag": "block", "protocol": "blackhole"},
+            {"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "again",
+                "sniffing": {"enabled": true, "destOverride": ["tls"], "routeOnly": true}}},
+            {"tag": "direct", "protocol": "freedom"}
+        ],
+        "routing": {"rules": [
+            {"inboundTag": ["tun-in"], "outboundTag": "lb"},
+            {"inboundTag": ["again"], "protocol": ["tls"], "outboundTag": "direct"},
+            {"inboundTag": ["again"], "outboundTag": "block"}
+        ]}
+    }"#;
+    let mut core = Core::new(parse_xray_json(raw).unwrap().config).unwrap();
+    core.start().await.unwrap();
+    let mut client = TunTcpClient::new();
+    client.connect(echo);
+    pump_tun_until(&mut client, core.tun(), TunTcpClient::may_send).await;
+    let hello = tls_record_with_sni("loopback.example");
+    client.send_payload(&hello);
+    let mut received = Vec::new();
+    pump_tun_until(&mut client, core.tun(), |client| {
+        received.extend_from_slice(&client.recv_available());
+        received.len() >= hello.len()
+    })
+    .await;
+    assert_eq!(received, hello);
+    let snapshot = core.connection_snapshot();
+    assert_eq!(snapshot.connections.len(), 1);
+    assert_eq!(
+        snapshot.connections[0].outbound_tag.as_deref(),
+        Some("direct")
+    );
+    core.stop().await.unwrap();
+    echo_handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn socks_tcp_goes_through_a_loopback() {
     let (echo, echo_handle) = spawn_echo_server().await;
@@ -83,6 +273,59 @@ async fn socks_udp_goes_through_a_loopback() {
     let response = parse_socks5_udp_datagram(&response[..len]).unwrap();
     assert_eq!(&response.payload[..], b"looped datagram");
     drop(control);
+    core.stop().await.unwrap();
+    echo_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn tun_udp_loopback_sniffing_routes_quic_sni_and_preserves_datagram() {
+    let (echo, echo_handle) = spawn_udp_echo_server().await;
+    let raw = r#"{
+        "inbounds": [{"tag": "tun-in", "protocol": "tun"}],
+        "outbounds": [
+            {"tag": "block", "protocol": "blackhole"},
+            {"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "again",
+                "sniffing": {"enabled": true, "destOverride": ["quic"], "routeOnly": true}}},
+            {"tag": "direct", "protocol": "freedom"}
+        ],
+        "routing": {"rules": [
+            {"inboundTag": ["tun-in"], "outboundTag": "lb"},
+            {"inboundTag": ["again"], "domain": ["full:quic.example"], "outboundTag": "direct"},
+            {"inboundTag": ["again"], "outboundTag": "block"}
+        ]}
+    }"#;
+    let mut core = Core::new(parse_xray_json(raw).unwrap().config).unwrap();
+    core.start().await.unwrap();
+    let app = Ipv4Addr::new(10, 10, 0, 2);
+    let payload = quic_initial_packet_with_sni("quic.example");
+    core.tun()
+        .push_inbound(Bytes::from(ipv4_udp_packet(
+            app,
+            49_200,
+            Ipv4Addr::LOCALHOST,
+            echo.port(),
+            &payload,
+        )))
+        .await
+        .unwrap();
+    let reply = poll_tun_outbound_until(core.tun(), |packet| {
+        ipv4_udp_payload(packet) == Some(payload.as_slice())
+    })
+    .await;
+    assert_ipv4_udp_packet(
+        &reply,
+        Ipv4Addr::LOCALHOST,
+        echo.port(),
+        app,
+        49_200,
+        &payload,
+    );
+    let snapshot = core.connection_snapshot();
+    assert_eq!(snapshot.connections.len(), 1);
+    assert_eq!(
+        snapshot.connections[0].outbound_tag.as_deref(),
+        Some("direct")
+    );
     core.stop().await.unwrap();
     echo_handle.await.unwrap();
 }

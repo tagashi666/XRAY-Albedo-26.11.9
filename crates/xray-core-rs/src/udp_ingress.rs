@@ -290,6 +290,52 @@ impl UdpIngress {
     }
 }
 
+/// Sniffs a UDP flow's already-buffered datagrams, then waits for more while
+/// the flow is a QUIC ClientHello spread over datagrams. `first` is the
+/// datagram that opened the flow; any datagrams already in `ingress.replay`
+/// are fed again before new ones are taken from `ingress.rx`. Every newly
+/// read datagram is appended to the replay queue so the relay sends all of
+/// them in order.
+pub(crate) async fn sniff_udp_ingress(
+    config: &InboundSniffingConfig,
+    original: &Target,
+    first: &[u8],
+    ingress: &mut UdpIngress,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<Sniffed> {
+    let mut sniffer = UdpSniffer::new(config, original);
+    let deadline = tokio::time::Instant::now() + SNIFF_WAIT;
+    let mut buffered = first.len();
+    let mut progress = sniffer.feed(first);
+    let mut replay_index = 0usize;
+    while matches!(progress, UdpSniffProgress::NeedMore) && buffered < QUIC_MAX_CRYPTO_STREAM_SIZE {
+        let next = if let Some(datagram) = ingress.replay.get(replay_index).cloned() {
+            replay_index += 1;
+            Some(datagram)
+        } else {
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.changed() => None,
+                next = tokio::time::timeout_at(deadline, ingress.rx.recv()) => next.ok().flatten(),
+            };
+            if let Some(datagram) = &next {
+                ingress.replay.push_back(datagram.clone());
+                replay_index = ingress.replay.len();
+            }
+            next
+        };
+        let Some(datagram) = next else {
+            break;
+        };
+        buffered += datagram.len();
+        progress = sniffer.feed(&datagram);
+    }
+    match progress {
+        UdpSniffProgress::Done(sniffed) => sniffed,
+        UdpSniffProgress::NeedMore => None,
+    }
+}
+
 /// Sniffs a UDP flow from its first datagram, reading later ones while a QUIC
 /// ClientHello continues across datagrams.
 ///
@@ -305,27 +351,7 @@ pub(crate) async fn sniff_udp_flow(
     shutdown: &mut watch::Receiver<bool>,
 ) -> (Option<Sniffed>, UdpIngress) {
     let mut ingress = rx.into();
-    let mut sniffer = UdpSniffer::new(config, original);
-    let deadline = tokio::time::Instant::now() + SNIFF_WAIT;
-    let mut buffered = first.len();
-    let mut progress = sniffer.feed(first);
-    while matches!(progress, UdpSniffProgress::NeedMore) && buffered < QUIC_MAX_CRYPTO_STREAM_SIZE {
-        let next = tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            next = tokio::time::timeout_at(deadline, ingress.rx.recv()) => next,
-        };
-        let Ok(Some(datagram)) = next else {
-            break;
-        };
-        buffered += datagram.len();
-        progress = sniffer.feed(&datagram);
-        ingress.replay.push_back(datagram);
-    }
-    let sniffed = match progress {
-        UdpSniffProgress::Done(sniffed) => sniffed,
-        UdpSniffProgress::NeedMore => None,
-    };
+    let sniffed = sniff_udp_ingress(config, original, first, &mut ingress, shutdown).await;
     (sniffed, ingress)
 }
 

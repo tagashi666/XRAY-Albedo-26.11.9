@@ -82,7 +82,7 @@ This establishes the listed tests on the combined tree, not NAT or device proof.
 | #81: Android cleanup/helpers | Stage 1 merged in #82; stage 2 cleanup follows separately; stage 3 helpers remain optional | Host SDK work; preserve documented ownership and lifecycle rules |
 | #79: HTTP outbound | HTTP/1.1 and HTTP/2 CONNECT, optional Basic auth and custom headers, flat or legacy settings, every transport with none/TLS/REALITY since 0.10.0, TCP only | Tested subset of the pinned Xray client; status 200 only, one try, bounded head, early bytes kept, HTTP/2 tunnels end with `END_STREAM` |
 | #86: mobile SOCKS bootstrap | Android and Apple prepare SOCKS carrier hosts/literals before VPN setup; Apple excludes carrier routes | Integration gap fixed; destination DNS remains at the proxy |
-| SOCKS inbound `udp` | `"udp": false` refuses `UDP ASSOCIATE` without a relay; an absent `udp` keeps it enabled | Explicit `false` matches the reference; the absent default differs and is an open question below |
+| SOCKS inbound `udp` | Go boolean; `"udp": true` enables `UDP ASSOCIATE`, while explicit `false` or an absent/`null` `udp` refuses it without a relay | Matches the reference, including the absent/`null` `false` default |
 | Policy half-close timeouts | SOCKS and HTTP relays switch from `connIdle` to `downlinkOnly` after the client finished sending and to `uplinkOnly` after the server did; both default to 1 s | Source-derived from the outbound timers (`proxy/freedom/freedom.go`, `proxy/vless/outbound/outbound.go`) and `SessionDefault` in `features/policy/policy.go`; covered by paused-clock unit tests, not by interop. Stricter: the inbound level also bounds each phase, while the reference SOCKS/HTTP inbounds run no timer of their own |
 
 ## Password-protected SOCKS UDP: deliberate restriction
@@ -141,18 +141,17 @@ a declared `127.0.0.1` endpoint is answered `05 07 00 01 00 00 00 00 00 00` and
 the connection is closed. Under `password` the same reply follows a successful
 login. `CONNECT` succeeds on each of these inbounds; `"udp": true` relays.
 
-xray-rust now gives the explicit `false` case the same reply, creates no relay
-socket, dials nothing and closes the control connection, for noauth and
-password inbounds; `CONNECT` is unchanged. The
+xray-rust now gives explicit `false`, absent, and `null` (or no `settings`
+object) the same refusal and reply, creates no relay socket, dials nothing and
+closes the control connection, for noauth and password inbounds; `"udp": true`
+still relays and `CONNECT` is unchanged. The
 [runtime tests](../crates/xray-core-rs/tests/runtime_data_path_tests/socks_inbound_udp.rs)
 `socks_udp_false_refuses_udp_associate_without_relay_or_dial`,
 `socks_password_udp_false_refuses_udp_associate_after_login` and
-`socks_udp_true_or_absent_keeps_relaying` cover this with a counting socket
-protector. As in Xray-core, the refusal goes out once the command byte is
-read, before the address. One difference remains: an absent `udp` keeps
-`UDP ASSOCIATE` enabled; Xray-core refuses it. Adopting the reference default
-would turn UDP off for existing profiles that omit the field, so it is left
-for a maintainer decision rather than changed silently.
+`socks_udp_true_keeps_relaying_and_absent_refuses` cover this with a counting
+socket protector. As in Xray-core, the refusal goes out once the command byte
+is read, before the address. The absent default now matches the reference;
+profiles that rely on UDP must set `"udp": true` explicitly.
 
 ## SOCKS inbound handshake deadline
 
@@ -2427,8 +2426,8 @@ Xray-core's VLESS, Trojan and Shadowsocks servers by
   `headers` followed in 0.10.0 (see [HTTP/2 `CONNECT`](config-compatibility.md#http2-connect)).
 - [x] Add bounded SOCKS share-link import separately from outbound protocol
   support, with native SDK capability checks; see [the contract](socks-profile-import.md).
-- [ ] Decide whether an absent SOCKS inbound `udp` should follow Xray-core's
-  `false` default; see [SOCKS inbound `udp`](#socks-inbound-udp-false-and-the-absent-default).
+- [x] Adopt the reference SOCKS inbound absent-`udp` default; see
+  [SOCKS inbound `udp`](#socks-inbound-udp-false-and-the-absent-default).
 - [ ] Keep #81 cleanup separate from new SDK API/lifecycle behavior and verify
   each against the documented FFI/host contract.
 - [x] Decide whether Chrome-family hellos should draw their GREASE values and

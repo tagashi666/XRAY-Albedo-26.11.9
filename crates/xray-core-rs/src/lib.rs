@@ -1640,6 +1640,7 @@ impl Core {
                 InboundProtocol::Http(settings) => tokio::spawn(http::serve_http_listener(
                     listener,
                     Arc::new(settings.accounts),
+                    settings.allow_transparent,
                     inbound_tag,
                     Arc::clone(&config),
                     Arc::clone(&outbound_router),

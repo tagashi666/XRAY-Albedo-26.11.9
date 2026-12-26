@@ -2360,7 +2360,10 @@ fn rust_core_config_with_transport(
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(SocksInboundSettings {
+                udp: true,
+                ..Default::default()
+            }),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -4218,7 +4221,7 @@ async fn run_fragmented_xray_interop(reality: bool, legacy: bool, vision: bool) 
     if legacy {
         outbounds.push(json!({"protocol":"freedom","tag":"fragment","settings":{"fragment":{"packets":"tlshello","length":11,"interval":1,"maxSplit":24}}}));
     }
-    let raw = json!({"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":0,"protocol":"socks","settings":{"auth":"noauth"}}],"outbounds":outbounds});
+    let raw = json!({"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":0,"protocol":"socks","settings":{"auth":"noauth","udp":true}}],"outbounds":outbounds});
     let config = parse_xray_json_legacy(&raw.to_string()).unwrap().config;
     let dialer = (!reality).then(|| rust_tls_core_config_and_dialer(&xray, flow).1);
     if vision {
@@ -4323,7 +4326,7 @@ async fn run_cut_writes_interop(
     };
     stream["finalmask"] = json!({"tcp":[{"type":"fragment","settings":fragment}]});
     let raw = json!({
-        "inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":0,"protocol":"socks","settings":{"auth":"noauth"}}],
+        "inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":0,"protocol":"socks","settings":{"auth":"noauth","udp":true}}],
         "outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"127.0.0.1","port":relay.port(),
             "users":[{"id":TEST_UUID,"encryption":"none"}]}]},"streamSettings":stream}]
     });

@@ -4075,6 +4075,7 @@ async fn open_tcp_flow(
     let mut close_guard = TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
     let mut client_already_opened = false;
     let mut initial_upload = VecDeque::new();
+    let mut sniff_buffer = BytesMut::new();
     let mut protocol = None;
     let mut attributes = None;
     if let TcpBridgeDestination::Standard { restored, .. } = &destination {
@@ -4094,7 +4095,7 @@ async fn open_tcp_flow(
                 return None;
             }
             client_already_opened = true;
-            let Some((upload, sniffed)) = read_tun_tcp_sniff_payload(
+            let Some((upload, buffer, sniffed)) = read_tun_tcp_sniff_payload(
                 &mut from_stack,
                 &mut shutdown,
                 sniffing_config,
@@ -4107,6 +4108,7 @@ async fn open_tcp_flow(
                 return None;
             };
             initial_upload = upload;
+            sniff_buffer = buffer;
             attributes = sniffed.attributes;
             if let Some(sniffed) = sniffed.sniffed {
                 protocol = Some(sniffed.protocol);
@@ -4125,35 +4127,89 @@ async fn open_tcp_flow(
         );
     }
 
-    let client_target = destination.client_target();
-    let TcpBridgeDestination::Standard { route_target, .. } = &destination else {
+    if !client_already_opened && context.outbound_router.has_loopback_sniffing() {
+        // A loopback's sniffing may need the app's first bytes before the
+        // final outbound is known, so let the stack send them as the inbound
+        // sniffing path above does.
+        let opened = tokio::select! {
+            biased;
+            () = wait_for_tun_shutdown(&mut shutdown) => false,
+            opened = close_guard.open_for_sniffing(context.inbound_policy.handshake) => opened,
+        };
+        if !opened {
+            return None;
+        }
+        client_already_opened = true;
+    }
+
+    let client_target = destination.client_target().clone();
+    let TcpBridgeDestination::Standard {
+        restored,
+        route_target,
+    } = &destination
+    else {
         unreachable!("only ordinary TCP flows need a route after sniffing")
     };
+    let provenance = restored.provenance;
     let route = xray_config::RouteContext {
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
         ..context.app_route(client)
     };
-    let node = tokio::select! {
-        biased;
-        () = wait_for_tun_shutdown(&mut shutdown) => return None,
-        result = context.outbound_router.select_session_node_with_resolver(
-            &route, route_target.as_ref().unwrap_or(client_target), client_target,
-            context.dns_resolver.as_ref(),
-        ) => result,
+    let routed = {
+        let mut sniffer_shutdown = shutdown.clone();
+        let mut sniffer = TunTcpLoopbackSniffer {
+            from_stack: &mut from_stack,
+            shutdown: &mut sniffer_shutdown,
+            initial_upload: &mut initial_upload,
+            sniff_buffer: &mut sniff_buffer,
+        };
+        tokio::select! {
+            biased;
+            () = wait_for_tun_shutdown(&mut shutdown) => return None,
+            routed = context
+                .outbound_router
+                .select_tcp_session_outbound_with_loopback_sniffing(
+                    &route,
+                    route_target.as_ref().unwrap_or(&client_target),
+                    &client_target,
+                    true,
+                    context.dns_resolver.as_ref(),
+                    Some(&mut sniffer),
+                ) => routed,
+        }
     };
-    let Ok(node) = node else {
-        record_tcp_target_rejection(&context, client_target, "TUN TCP outbound selection failed");
-        close_guard.abort().await;
-        return None;
+    let routed = match routed {
+        Ok(routed) => routed,
+        Err(_) => {
+            record_tcp_target_rejection(
+                &context,
+                &client_target,
+                "TUN TCP outbound selection failed",
+            );
+            close_guard.abort().await;
+            return None;
+        }
     };
+    let node = routed.selected.node;
+    if routed.route_target != routed.dial_target || routed.dial_target != client_target {
+        let route_only = routed.route_target != routed.dial_target;
+        destination = TcpBridgeDestination::Standard {
+            restored: RestoredClientTarget {
+                target: routed.dial_target.clone(),
+                provenance,
+            },
+            route_target: route_only.then_some(routed.route_target),
+        };
+    }
+    let client_target = destination.client_target().clone();
     let action = if context.outbound_router.graph().node(node)?.kind() == OutboundNodeKind::Dns {
         match context.outbound_router.factory().cached_dns_outbound(node) {
             Ok(outbound) => DnsTcpAction::Outbound(outbound),
             Err(_) => {
                 record_tcp_target_rejection(
                     &context,
-                    client_target,
+                    &client_target,
                     "TUN DNS TCP outbound is unavailable",
                 );
                 close_guard.abort().await;
@@ -4172,14 +4228,14 @@ async fn open_tcp_flow(
         if matches!(action, DnsTcpAction::Reject) {
             record_tcp_target_rejection(
                 &context,
-                client_target,
+                &client_target,
                 "TUN DNS TCP proxy is unavailable",
             );
             close_guard.abort().await;
             return None;
         }
         let Ok(permit) = Arc::clone(&context.dns_tcp_flow_permits).try_acquire_owned() else {
-            record_tcp_target_rejection(&context, client_target, "TUN DNS TCP flow limit reached");
+            record_tcp_target_rejection(&context, &client_target, "TUN DNS TCP flow limit reached");
             close_guard.abort().await;
             return None;
         };
@@ -4297,7 +4353,11 @@ async fn read_tun_tcp_sniff_payload(
     config: &InboundSniffingConfig,
     target: &Target,
     record_attributes: bool,
-) -> Option<(VecDeque<StackToRemoteData>, crate::sniffing::TcpSniffed)> {
+) -> Option<(
+    VecDeque<StackToRemoteData>,
+    BytesMut,
+    crate::sniffing::TcpSniffed,
+)> {
     let mut initial_upload = VecDeque::new();
     let mut sniff_buffer = BytesMut::with_capacity(crate::sniffing::TCP_SNIFF_BUFFER_SIZE);
     let timeout = sleep(crate::sniffing::TCP_SNIFF_WAIT);
@@ -4320,7 +4380,7 @@ async fn read_tun_tcp_sniff_payload(
                             record_attributes,
                         )
                         .done();
-                        return Some((initial_upload, sniffed));
+                        return Some((initial_upload, sniff_buffer, sniffed));
                     }
                     data = from_stack.recv() => match data {
                         Some(data) => data,
@@ -4338,7 +4398,7 @@ async fn read_tun_tcp_sniff_payload(
                                 record_attributes,
                             )
                             .done();
-                            return Some((initial_upload, sniffed));
+                            return Some((initial_upload, sniff_buffer, sniffed));
                         }
                     },
                 };
@@ -4351,7 +4411,96 @@ async fn read_tun_tcp_sniff_payload(
             full,
             record_attributes,
         ) {
-            return Some((initial_upload, sniffed));
+            return Some((initial_upload, sniff_buffer, sniffed));
+        }
+    }
+}
+
+/// A loopback outbound's sniffer over a TUN TCP flow's queued upload segments.
+struct TunTcpLoopbackSniffer<'a> {
+    from_stack: &'a mut mpsc::Receiver<StackToRemoteData>,
+    shutdown: &'a mut watch::Receiver<bool>,
+    initial_upload: &'a mut VecDeque<StackToRemoteData>,
+    sniff_buffer: &'a mut BytesMut,
+}
+
+#[async_trait::async_trait]
+impl crate::sniffing::TcpLoopbackSniffer for TunTcpLoopbackSniffer<'_> {
+    async fn sniff_loopback(
+        &mut self,
+        config: &InboundSniffingConfig,
+        original: &Target,
+        record_attributes: bool,
+    ) -> crate::sniffing::TcpSniffed {
+        if !self.sniff_buffer.is_empty() {
+            let full =
+                self.sniff_buffer.len() >= crate::sniffing::tcp_sniff_limit(self.sniff_buffer);
+            if let crate::sniffing::TcpSniff::Done(sniffed) =
+                crate::sniffing::sniff_tcp_initial_payload(
+                    config,
+                    original,
+                    self.sniff_buffer,
+                    full,
+                    record_attributes,
+                )
+            {
+                return sniffed;
+            }
+        }
+        let timeout = sleep(crate::sniffing::TCP_SNIFF_WAIT);
+        tokio::pin!(timeout);
+        loop {
+            let data = tokio::select! {
+                changed = self.shutdown.changed() => {
+                    if changed.is_err() || *self.shutdown.borrow() {
+                        return crate::sniffing::sniff_tcp_initial_payload(
+                            config,
+                            original,
+                            self.sniff_buffer,
+                            true,
+                            record_attributes,
+                        )
+                        .done();
+                    }
+                    continue;
+                }
+                () = &mut timeout => {
+                    return crate::sniffing::sniff_tcp_initial_payload(
+                        config,
+                        original,
+                        self.sniff_buffer,
+                        true,
+                        record_attributes,
+                    )
+                    .done();
+                }
+                data = self.from_stack.recv() => match data {
+                    Some(data) => data,
+                    None => {
+                        return crate::sniffing::sniff_tcp_initial_payload(
+                            config,
+                            original,
+                            self.sniff_buffer,
+                            true,
+                            record_attributes,
+                        )
+                        .done();
+                    }
+                },
+            };
+            let full = crate::sniffing::append_tcp_sniff_segment(self.sniff_buffer, &data.data);
+            self.initial_upload.push_back(data);
+            if let crate::sniffing::TcpSniff::Done(sniffed) =
+                crate::sniffing::sniff_tcp_initial_payload(
+                    config,
+                    original,
+                    self.sniff_buffer,
+                    full,
+                    record_attributes,
+                )
+            {
+                return sniffed;
+            }
         }
     }
 }
@@ -5961,33 +6110,62 @@ async fn bridge_udp_flow(
             let (node, target, sniffed) = choice.into_targets(key);
             (node, target, sniffed, from_stack)
         }
-        dns_routes::Route::Ordinary(policy) => {
+        dns_routes::Route::Ordinary(_policy) => {
             let Some(restored) = context
                 .restored_target_from_endpoint(key.target.into_endpoint(), RoutingNetwork::Udp)
             else {
                 return;
             };
-            let (sniffed, from_stack) = sniff_tun_udp_target(
+            let (mut sniffed, mut from_stack) = sniff_tun_udp_target(
                 &context,
                 &restored.target,
                 restored.provenance,
                 &first_payload,
                 from_stack,
                 &mut shutdown,
-                policy.sniffed_routing.protocol,
+                _policy.sniffed_routing.protocol,
             )
             .await;
-            let Ok(node) = dns_routes::select_node(&context, &policy, key, &sniffed).await else {
-                crate::debug_log::log_access_rejected(
-                    &context.runtime_logger,
-                    "tun",
-                    &sniffed.route_target,
-                    "udp outbound selection failed",
-                );
-                context.tun.record_udp_open_error();
-                return;
+            let route = xray_config::RouteContext {
+                protocol: sniffed.protocol.map(crate::sniffing::SniffedProtocol::name),
+                ..context.app_route(Some(key.client.socket_addr()))
             };
-            (node, restored.target, sniffed, from_stack)
+            let routed = {
+                let mut sniffer_shutdown = shutdown.clone();
+                let mut sniffer = crate::sniffing::UdpIngressLoopbackSniffer {
+                    first: &first_payload,
+                    ingress: &mut from_stack,
+                    shutdown: &mut sniffer_shutdown,
+                };
+                let routed = context
+                    .outbound_router
+                    .select_udp_session_outbound_with_loopback_sniffing(
+                        &route,
+                        &sniffed.route_target,
+                        &sniffed.dial_target,
+                        true,
+                        context.dns_resolver.as_ref(),
+                        Some(&mut sniffer),
+                    )
+                    .await;
+                routed
+            };
+            let routed = match routed {
+                Ok(routed) => routed,
+                Err(error) => {
+                    crate::debug_log::log_access_rejected(
+                        &context.runtime_logger,
+                        "tun",
+                        &sniffed.route_target,
+                        error,
+                    );
+                    context.tun.record_udp_open_error();
+                    return;
+                }
+            };
+            sniffed.route_target = routed.route_target;
+            sniffed.dial_target = routed.dial_target;
+            (routed.selected.node, restored.target, sniffed, from_stack)
         }
         dns_routes::Route::Existing | dns_routes::Route::Failed => {
             unreachable!("only a new relay is admitted")
@@ -12312,7 +12490,7 @@ mod tests {
             .await
             .unwrap();
         drop(to_remote);
-        let (upload, _) = tokio::time::timeout(
+        let (upload, _, _) = tokio::time::timeout(
             Duration::from_secs(5),
             read_tun_tcp_sniff_payload(
                 &mut from_stack,
@@ -12357,7 +12535,7 @@ mod tests {
         let (_to_remote, mut from_stack) = mpsc::channel::<StackToRemoteData>(4);
 
         let started = tokio::time::Instant::now();
-        let (upload, sniffed) = read_tun_tcp_sniff_payload(
+        let (upload, _, sniffed) = read_tun_tcp_sniff_payload(
             &mut from_stack,
             &mut shutdown,
             &config,

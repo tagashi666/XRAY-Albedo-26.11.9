@@ -1234,20 +1234,6 @@ impl Parser<'_> {
         }
 
         self.reject_unknown_fields(settings, &settings_path, &surface::HTTP_SETTINGS);
-
-        if matches!(
-            self.optional_bool_at(
-                settings,
-                "allowTransparent",
-                format!("{settings_path}.allowTransparent"),
-            ),
-            Some(true)
-        ) {
-            self.error(
-                format!("{settings_path}.allowTransparent"),
-                "http transparent proxy mode is unsupported",
-            );
-        }
     }
 
     fn parse_outbounds(&mut self) -> Vec<OutboundConfig> {

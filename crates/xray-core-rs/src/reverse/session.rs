@@ -94,19 +94,19 @@ async fn serve_tcp(
         && crate::sniffing::should_sniff_tcp(sniffing, sniffed_routing.tcp());
     let mut route_target = restored.target.clone();
     let mut dial_target = restored.target;
-    let mut initial_payload = Bytes::new();
+    let mut payload = Vec::new();
     let mut sniffed_protocol = None;
     let mut protocol = None;
     let mut attributes = None;
     if let (true, Some(config)) = (sniff, sniffing) {
-        let (payload, sniffed) = crate::socks::read_tcp_sniff_payload(
+        let sniffed = crate::socks::sniff_tcp_payload_into(
             &mut session,
+            &mut payload,
             config,
             &dial_target,
             sniffed_routing.attributes,
         )
         .await;
-        initial_payload = payload;
         attributes = sniffed.attributes;
         if let Some(sniffed) = sniffed.sniffed {
             protocol = Some(sniffed.protocol);
@@ -135,18 +135,26 @@ async fn serve_tcp(
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
     };
-    let selected = match context
-        .router
-        .select_tcp_session_outbound_with_tag_and_resolver(
-            &route,
-            &route_target,
-            &dial_target,
-            true,
-            context.dns.destination.as_ref(),
-        )
-        .await
-    {
-        Ok(selected) => selected,
+    let routed = {
+        let mut sniffer = crate::sniffing::StreamLoopbackSniffer {
+            stream: &mut session,
+            payload: &mut payload,
+        };
+        let routed = context
+            .router
+            .select_tcp_session_outbound_with_loopback_sniffing(
+                &route,
+                &route_target,
+                &dial_target,
+                true,
+                context.dns.destination.as_ref(),
+                Some(&mut sniffer),
+            )
+            .await;
+        routed
+    };
+    let routed = match routed {
+        Ok(routed) => routed,
         Err(error) => {
             if let Some(label) = label.as_deref() {
                 crate::debug_log::log_access_rejected(logger, label, &route_target, error);
@@ -154,6 +162,10 @@ async fn serve_tcp(
             return true;
         }
     };
+    route_target = routed.route_target;
+    dial_target = routed.dial_target;
+    let selected = routed.selected;
+    let initial_payload = Bytes::from(payload);
     let connection = context.registry.register(
         Some(context.reverse.tag.clone()),
         selected.tag.clone(),

@@ -1,10 +1,11 @@
 //! SOCKS inbound `settings.udp`.
 //!
-//! With `"udp": false`, the pinned Xray-core v26.7.28 answers `UDP ASSOCIATE`
-//! with `REP = 0x07` (command not supported) and a zero IPv4 bind, before it
-//! creates a relay socket, and then closes the control connection; `CONNECT`
-//! is unaffected. A counting socket protector observes every socket the
-//! transport dialer creates, and a `CONNECT` or relayed datagram proves it counts.
+//! With `"udp": false` or an absent/`null` `udp`, the pinned Xray-core
+//! v26.7.28 answers `UDP ASSOCIATE` with `REP = 0x07` (command not supported)
+//! and a zero IPv4 bind, before it creates a relay socket, and then closes the
+//! control connection; `CONNECT` is unaffected. A counting socket protector
+//! observes every socket the transport dialer creates, and a `CONNECT` or
+//! relayed datagram proves it counts.
 
 use std::net::SocketAddrV4;
 
@@ -161,39 +162,45 @@ async fn socks_password_udp_false_refuses_udp_associate_after_login() {
     .unwrap();
 }
 
-/// An absent `udp` keeps `UDP ASSOCIATE` enabled, as before; Xray-core would
-/// treat it as `false`. The docs record this as an open compatibility question.
+/// Explicit `udp: true` keeps `UDP ASSOCIATE` relaying; an absent `udp`
+/// reads as false, as Xray-core reads it, and refuses before a relay or dial.
 #[tokio::test]
-async fn socks_udp_true_or_absent_keeps_relaying() {
+async fn socks_udp_true_keeps_relaying_and_absent_refuses() {
     timeout(Duration::from_secs(5), async {
-        for settings in [
-            r#"{"auth": "noauth", "udp": true}"#,
-            r#"{"auth": "noauth"}"#,
-        ] {
-            let (echo_addr, echo_handle) = spawn_udp_echo_server().await;
-            let (mut core, protector, socks_addr) = start_socks_core(settings).await;
+        let (echo_addr, echo_handle) = spawn_udp_echo_server().await;
+        let (mut core, protector, socks_addr) =
+            start_socks_core(r#"{"auth": "noauth", "udp": true}"#).await;
 
+        let mut control = TcpStream::connect(socks_addr).await.unwrap();
+        let relay_addr = socks5_udp_associate(&mut control).await;
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = Target::new(
+            RoutingTargetAddr::Ip(echo_addr.ip()),
+            echo_addr.port(),
+            RoutingNetwork::Udp,
+        );
+        let request = encode_socks5_udp_datagram(&target, b"udp on").unwrap();
+        socket.send_to(&request, relay_addr).await.unwrap();
+        let mut response = vec![0; 2048];
+        let (len, _) = socket.recv_from(&mut response).await.unwrap();
+        let response = parse_socks5_udp_datagram(&response[..len]).unwrap();
+        assert_eq!(&response.payload[..], b"udp on");
+        assert!(protector.calls() > 0, "relay dial was not observed");
+
+        drop(socket);
+        drop(control);
+        core.stop().await.unwrap();
+        echo_handle.await.unwrap();
+
+        let (mut core, protector, socks_addr) = start_socks_core(r#"{"auth": "noauth"}"#).await;
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        for declared in declared_endpoints(&client) {
             let mut control = TcpStream::connect(socks_addr).await.unwrap();
-            let relay_addr = socks5_udp_associate(&mut control).await;
-            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let target = Target::new(
-                RoutingTargetAddr::Ip(echo_addr.ip()),
-                echo_addr.port(),
-                RoutingNetwork::Udp,
-            );
-            let request = encode_socks5_udp_datagram(&target, b"udp on").unwrap();
-            socket.send_to(&request, relay_addr).await.unwrap();
-            let mut response = vec![0; 2048];
-            let (len, _) = socket.recv_from(&mut response).await.unwrap();
-            let response = parse_socks5_udp_datagram(&response[..len]).unwrap();
-            assert_eq!(&response.payload[..], b"udp on", "{settings}");
-            assert!(protector.calls() > 0, "relay dial was not observed");
-
-            drop(socket);
-            drop(control);
-            core.stop().await.unwrap();
-            echo_handle.await.unwrap();
+            negotiate_no_auth(&mut control).await;
+            assert_udp_associate_refused(&mut control, declared).await;
         }
+        assert_eq!(protector.calls(), 0, "an absent udp refused without a dial");
+        core.stop().await.unwrap();
     })
     .await
     .unwrap();

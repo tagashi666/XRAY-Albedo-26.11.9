@@ -634,6 +634,7 @@ async fn handle_socks_http_connection(
         inbound,
         deadline,
         &HttpInboundAccounts::from(auth),
+        false,
         inbound_tag,
         config,
         outbound_router,
@@ -754,24 +755,29 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
     let effective_target = restored_target.target;
     let mut route_target = effective_target.clone();
     let mut dial_target = effective_target;
-    let mut initial_payload = Bytes::new();
+    let mut payload = Vec::new();
     let mut sniffed_protocol = None;
     let mut protocol = None;
     let mut attributes = None;
+    let mut reply_sent = false;
+    let loopback_sniffing = outbound_router.has_loopback_sniffing();
 
     if sniff_tcp {
-        if SOCKS_REPLY && write_socks5_success(&mut inbound).await.is_err() {
-            return None;
+        if SOCKS_REPLY {
+            if write_socks5_success(&mut inbound).await.is_err() {
+                return None;
+            }
+            reply_sent = true;
         }
         if let Some(config) = sniffing_config {
-            let (payload, sniffed) = read_tcp_sniff_payload(
+            let sniffed = sniff_tcp_payload_into(
                 &mut inbound,
+                &mut payload,
                 config,
                 &dial_target,
                 sniffed_routing.attributes,
             )
             .await;
-            initial_payload = payload;
             attributes = sniffed.attributes;
             if let Some(sniffed) = sniffed.sniffed {
                 protocol = Some(sniffed.protocol);
@@ -787,6 +793,13 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                 }
             }
         }
+    } else if SOCKS_REPLY && loopback_sniffing {
+        // A loopback's sniffing may wait for the client's first bytes, which
+        // a SOCKS client sends after its CONNECT success.
+        if write_socks5_success(&mut inbound).await.is_err() {
+            return None;
+        }
+        reply_sent = true;
     }
     let protocol = crate::sniffing::routing_protocol(
         protocol,
@@ -802,17 +815,25 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
         attributes: attributes.as_ref(),
     };
-    let selected = match outbound_router
-        .select_tcp_session_outbound_with_tag_and_resolver(
-            &route,
-            &route_target,
-            &dial_target,
-            true,
-            dns_resolvers.destination.as_ref(),
-        )
-        .await
-    {
-        Ok(outbound) => outbound,
+    let routed = {
+        let mut sniffer = crate::sniffing::StreamLoopbackSniffer {
+            stream: &mut inbound,
+            payload: &mut payload,
+        };
+        let routed = outbound_router
+            .select_tcp_session_outbound_with_loopback_sniffing(
+                &route,
+                &route_target,
+                &dial_target,
+                true,
+                dns_resolvers.destination.as_ref(),
+                Some(&mut sniffer),
+            )
+            .await;
+        routed
+    };
+    let routed = match routed {
+        Ok(routed) => routed,
         Err(error) => {
             if let Some(source) = source.as_deref() {
                 crate::debug_log::log_access_rejected(
@@ -822,12 +843,16 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                     error,
                 );
             }
-            if SOCKS_REPLY && !sniff_tcp {
+            if SOCKS_REPLY && !sniff_tcp && !reply_sent {
                 let _ = write_socks5_failure(&mut inbound).await;
             }
             return None;
         }
     };
+    route_target = routed.route_target;
+    dial_target = routed.dial_target;
+    let selected = routed.selected;
+    let initial_payload = Bytes::from(payload);
     let connection = connection_registry.register(
         inbound_tag.clone(),
         selected.tag.clone(),
@@ -864,7 +889,11 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             if let Some(source) = source.as_deref() {
                 crate::debug_log::log_access_accepted(&runtime_logger, source, &dial_target, "dns");
             }
-            if SOCKS_REPLY && !sniff_tcp && write_socks5_success(&mut inbound).await.is_err() {
+            if SOCKS_REPLY
+                && !sniff_tcp
+                && !reply_sent
+                && write_socks5_success(&mut inbound).await.is_err()
+            {
                 return None;
             }
             connection.mark_active();
@@ -897,7 +926,11 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             }
             // Xray's SOCKS server acknowledges CONNECT before dispatching, so a
             // blackholed client sees success followed by the response and close.
-            if SOCKS_REPLY && !sniff_tcp && write_socks5_success(&mut inbound).await.is_err() {
+            if SOCKS_REPLY
+                && !sniff_tcp
+                && !reply_sent
+                && write_socks5_success(&mut inbound).await.is_err()
+            {
                 return None;
             }
             tokio::select! {
@@ -944,7 +977,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                         error,
                     );
                 }
-                if SOCKS_REPLY && !sniff_tcp {
+                if SOCKS_REPLY && !sniff_tcp && !reply_sent {
                     let _ = write_socks5_failure(&mut inbound).await;
                 }
                 return None;
@@ -959,7 +992,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                         "outbound tcp open timed out",
                     );
                 }
-                if SOCKS_REPLY && !sniff_tcp {
+                if SOCKS_REPLY && !sniff_tcp && !reply_sent {
                     let _ = write_socks5_failure(&mut inbound).await;
                 }
                 return None;
@@ -975,7 +1008,8 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         );
     }
 
-    if SOCKS_REPLY && !sniff_tcp && write_socks5_success(&mut inbound).await.is_err() {
+    if SOCKS_REPLY && !sniff_tcp && !reply_sent && write_socks5_success(&mut inbound).await.is_err()
+    {
         return None;
     }
     if !initial_payload.is_empty() {
@@ -1053,6 +1087,7 @@ pub(crate) fn tcp_relay_policy(
 
 /// Reads a TCP flow's first bytes for sniffing, as Xray-core's dispatcher
 /// waits for them.
+#[cfg(test)]
 pub(crate) async fn read_tcp_sniff_payload<S>(
     inbound: &mut S,
     config: &InboundSniffingConfig,
@@ -1062,11 +1097,42 @@ pub(crate) async fn read_tcp_sniff_payload<S>(
 where
     S: tokio::io::AsyncRead + Unpin,
 {
+    let mut payload = Vec::new();
+    let sniffed =
+        sniff_tcp_payload_into(inbound, &mut payload, config, target, record_attributes).await;
+    (Bytes::from(payload), sniffed)
+}
+
+/// Sniffs a TCP flow from bytes already read into `buffer` and, when they are
+/// not enough, reads more from `inbound` within Xray-core's sniff wait. New
+/// bytes stay in `buffer` so the handler can send them to the final outbound.
+pub(crate) async fn sniff_tcp_payload_into<S>(
+    inbound: &mut S,
+    buffer: &mut Vec<u8>,
+    config: &InboundSniffingConfig,
+    target: &Target,
+    record_attributes: bool,
+) -> crate::sniffing::TcpSniffed
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let deadline = tokio::time::Instant::now() + crate::sniffing::TCP_SNIFF_WAIT;
-    let mut buffer = Vec::with_capacity(crate::sniffing::TCP_SNIFF_BUFFER_SIZE);
+
+    if !buffer.is_empty() {
+        if let crate::sniffing::TcpSniff::Done(sniffed) = crate::sniffing::sniff_tcp_initial_payload(
+            config,
+            target,
+            buffer,
+            false,
+            record_attributes,
+        ) {
+            return sniffed;
+        }
+    }
 
     loop {
-        let remaining = crate::sniffing::tcp_sniff_limit(&buffer) - buffer.len();
+        let limit = crate::sniffing::tcp_sniff_limit(buffer);
+        let remaining = limit.saturating_sub(buffer.len());
         if remaining == 0 {
             break;
         }
@@ -1086,23 +1152,16 @@ where
         if let crate::sniffing::TcpSniff::Done(sniffed) = crate::sniffing::sniff_tcp_initial_payload(
             config,
             target,
-            &buffer,
+            buffer,
             false,
             record_attributes,
         ) {
-            return (Bytes::copy_from_slice(&buffer), sniffed);
+            return sniffed;
         }
     }
 
-    let sniffed = crate::sniffing::sniff_tcp_initial_payload(
-        config,
-        target,
-        &buffer,
-        true,
-        record_attributes,
-    )
-    .done();
-    (Bytes::copy_from_slice(&buffer), sniffed)
+    crate::sniffing::sniff_tcp_initial_payload(config, target, buffer, true, record_attributes)
+        .done()
 }
 
 /// Where the `UDP ASSOCIATE` relay binds, so where the reply sends the client:
@@ -1581,7 +1640,7 @@ async fn bridge_socks_udp_flow(
     let effective_target = restored_target.target;
     let client_visible_target =
         (provenance == FakeIpTargetProvenance::Mapped).then(|| target.clone());
-    let (sniffed_target, from_client) = sniff_socks_udp_target(
+    let (sniffed_target, mut from_client) = sniff_socks_udp_target(
         &context,
         &effective_target,
         provenance,
@@ -1591,8 +1650,8 @@ async fn bridge_socks_udp_flow(
     )
     .await;
     let sniffed_protocol = sniffed_target.sniffed_protocol;
-    let route_target = sniffed_target.route_target;
-    let dial_target = sniffed_target.dial_target;
+    let mut route_target = sniffed_target.route_target;
+    let mut dial_target = sniffed_target.dial_target;
     let route = RouteContext {
         attributes: None,
         inbound_tag: context.inbound_tag.as_deref(),
@@ -1603,18 +1662,28 @@ async fn bridge_socks_udp_flow(
             .protocol
             .map(crate::sniffing::SniffedProtocol::name),
     };
-    let selected = match context
-        .outbound_router
-        .select_udp_session_outbound_with_tag_and_resolver(
-            &route,
-            &route_target,
-            &dial_target,
-            true,
-            context.dns_resolvers.destination.as_ref(),
-        )
-        .await
-    {
-        Ok(outbound) => outbound,
+    let routed = {
+        let mut sniffer_shutdown = shutdown.clone();
+        let mut sniffer = crate::sniffing::UdpIngressLoopbackSniffer {
+            first: &first_payload,
+            ingress: &mut from_client,
+            shutdown: &mut sniffer_shutdown,
+        };
+        let routed = context
+            .outbound_router
+            .select_udp_session_outbound_with_loopback_sniffing(
+                &route,
+                &route_target,
+                &dial_target,
+                true,
+                context.dns_resolvers.destination.as_ref(),
+                Some(&mut sniffer),
+            )
+            .await;
+        routed
+    };
+    let routed = match routed {
+        Ok(routed) => routed,
         Err(error) => {
             if context.runtime_logger.is_enabled() {
                 let source = context.client_label();
@@ -1628,6 +1697,9 @@ async fn bridge_socks_udp_flow(
             return;
         }
     };
+    route_target = routed.route_target;
+    dial_target = routed.dial_target;
+    let selected = routed.selected;
 
     if context.runtime_logger.is_enabled() {
         let selected_outbound =

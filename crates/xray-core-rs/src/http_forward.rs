@@ -62,7 +62,9 @@ pub(crate) async fn forward_plain_request(
         .restore_client_target(&request.destination);
     // Xray-core's HTTP inbound gives each forwarded request a content of
     // its own, without the inbound's sniffing settings, so nothing sniffs
-    // it, and routing sees the protocol as `http/1.1`.
+    // it, and routing sees the protocol as `http/1.1`. A loopback outbound
+    // with its own sniffing still sniffs the forwarded request bytes when
+    // routing continues through it.
     let route_target = restored.target;
     let dial_target = route_target.clone();
     let protocol = "http/1.1";
@@ -79,23 +81,30 @@ pub(crate) async fn forward_plain_request(
         protocol: Some(protocol),
         attributes: Some(&attributes),
     };
-    let selected = context
-        .router
-        .select_tcp_session_outbound_with_tag_and_resolver(
-            &route,
-            &route_target,
-            &dial_target,
-            true,
-            context.dns.destination.as_ref(),
-        )
-        .await;
+    let routed = {
+        let mut sniffer = crate::sniffing::SliceLoopbackSniffer {
+            payload: &forwarded,
+        };
+        let routed = context
+            .router
+            .select_tcp_session_outbound_with_loopback_sniffing(
+                &route,
+                &route_target,
+                &dial_target,
+                true,
+                context.dns.destination.as_ref(),
+                Some(&mut sniffer),
+            )
+            .await;
+        routed
+    };
     let source = context.logger.is_enabled().then(|| {
         inbound
             .peer_addr()
             .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string())
     });
-    let selected = match selected {
-        Ok(selected) => selected,
+    let routed = match routed {
+        Ok(routed) => routed,
         Err(error) => {
             if let Some(source) = source.as_deref() {
                 crate::debug_log::log_access_rejected(context.logger, source, &route_target, error);
@@ -104,6 +113,8 @@ pub(crate) async fn forward_plain_request(
             return false;
         }
     };
+    let dial_target = routed.dial_target;
+    let selected = routed.selected;
     let connection = context.registry.register(
         context.inbound_tag.map(ToOwned::to_owned),
         selected.tag.clone(),

@@ -238,7 +238,10 @@ pub(super) async fn process(
                 context.sniffing.as_ref(),
                 policy.sniffed_routing.protocol,
             ) && crate::sniffing::may_sniff_udp_payload(&packet.payload);
-            if matches!(restored.target.addr, RoutingTargetAddr::Ip(_)) && !sniff {
+            if matches!(restored.target.addr, RoutingTargetAddr::Ip(_))
+                && !sniff
+                && !router.has_loopback_sniffing()
+            {
                 match router.select_ip_session_node(
                     &policy,
                     &context.app_route(Some(key.client.socket_addr())),
@@ -267,7 +270,7 @@ pub(super) async fn process(
                 let context = context.clone();
                 let task = budget.dns_routes.tasks.spawn(async move {
                     let mut shutdown = shutdown;
-                    let (sniffed, rest) = sniff_tun_udp_target(
+                    let (mut sniffed, mut rest) = sniff_tun_udp_target(
                         &context,
                         &restored.target,
                         restored.provenance,
@@ -277,16 +280,41 @@ pub(super) async fn process(
                         policy.sniffed_routing.protocol,
                     )
                     .await;
+                    let route = xray_config::RouteContext {
+                        protocol: sniffed.protocol.map(crate::sniffing::SniffedProtocol::name),
+                        ..context.app_route(Some(key.client.socket_addr()))
+                    };
                     // A suspended platform resolver must release the pending
                     // slot and queue even if the TUN receives no more packets.
-                    let choice = tokio::time::timeout(
-                        dns_proxy::DNS_PROXY_TOTAL_TIMEOUT,
-                        select_node(&context, &policy, key, &sniffed),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(|node| Choice {
+                    let selected =
+                        tokio::time::timeout(dns_proxy::DNS_PROXY_TOTAL_TIMEOUT, async {
+                            let mut sniffer_shutdown = shutdown.clone();
+                            let mut sniffer = crate::sniffing::UdpIngressLoopbackSniffer {
+                                first: &first,
+                                ingress: &mut rest,
+                                shutdown: &mut sniffer_shutdown,
+                            };
+                            let routed = context
+                                .outbound_router
+                                .select_udp_session_outbound_with_loopback_sniffing(
+                                    &route,
+                                    &sniffed.route_target,
+                                    &sniffed.dial_target,
+                                    true,
+                                    context.dns_resolver.as_ref(),
+                                    Some(&mut sniffer),
+                                )
+                                .await;
+                            routed.map(|routed| {
+                                sniffed.route_target = routed.route_target;
+                                sniffed.dial_target = routed.dial_target;
+                                routed.selected.node
+                            })
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    let choice = selected.map(|node| Choice {
                         node,
                         targets: Some(Box::new((restored.target, sniffed))),
                         activity: None,
@@ -315,28 +343,6 @@ pub(super) async fn process(
         route, packet, original, flows, admission, budget, context, shutdown, tasks,
     )
     .await
-}
-
-pub(super) async fn select_node(
-    context: &TunRuntimeContext,
-    policy: &RoutingPolicyState,
-    key: UdpFlowKey,
-    sniffed: &TunUdpSniffedTarget,
-) -> Result<OutboundNodeId, crate::CoreError> {
-    let route = xray_config::RouteContext {
-        protocol: sniffed.protocol.map(crate::sniffing::SniffedProtocol::name),
-        ..context.app_route(Some(key.client.socket_addr()))
-    };
-    context
-        .outbound_router
-        .select_configured_node_with_resolver_in_policy(
-            policy,
-            &route,
-            &sniffed.route_target,
-            &sniffed.dial_target,
-            context.dns_resolver.as_ref(),
-        )
-        .await
 }
 
 pub(super) async fn complete(

@@ -18,14 +18,12 @@ impl Parser<'_> {
         let path = format!("$.inbounds[{index}].settings");
         SocksInboundSettings {
             auth: self.parse_socks_inbound_auth(settings, &path),
-            // Xray-core reads an absent or `null` `udp` as false; keeping it
-            // enabled preserves this runtime's earlier behavior until that is
-            // decided.
+            // Xray-core reads an absent or `null` `udp` as false.
             udp: match settings.get("udp") {
-                None | Some(Value::Null) => true,
+                None | Some(Value::Null) => false,
                 Some(_) => self
                     .optional_bool_at(settings, "udp", format!("{path}.udp"))
-                    .unwrap_or(true),
+                    .unwrap_or(false),
             },
             udp_address: self.parse_socks_inbound_udp_address(settings, &path),
         }

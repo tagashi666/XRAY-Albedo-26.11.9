@@ -966,8 +966,8 @@ Other top-level keys are rejected.
 
 | Protocol | Supported behavior | Unsupported or constrained behavior |
 | --- | --- | --- |
-| `socks` (alias `mixed`) | SOCKS5 `CONNECT` (and Tor's `RESOLVE`, as `CONNECT`), `UDP ASSOCIATE` unless `"udp": false`, SOCKS 4/4a `CONNECT`, HTTP `CONNECT` and plain HTTP forwarding on the same port, `userLevel`, sniffing; `auth` `noauth` or `password` with RFC 1929 `accounts` (or `users`) | GSSAPI; SOCKS5 and SOCKS 4 `BIND`; `accounts` with `noauth`; an `auth` other than `noauth` or `password`; an absent `udp` keeps `UDP ASSOCIATE` enabled, unlike Xray-core |
-| `http` | HTTP `CONNECT` and plain HTTP forwarding, `accounts` (Basic), timeout-shaped policy, `userLevel`, sniffing | Transparent proxy mode |
+| `socks` (alias `mixed`) | SOCKS5 `CONNECT` (and Tor's `RESOLVE`, as `CONNECT`), `UDP ASSOCIATE` when `"udp": true`, SOCKS 4/4a `CONNECT`, HTTP `CONNECT` and plain HTTP forwarding on the same port, `userLevel`, sniffing; `auth` `noauth` or `password` with RFC 1929 `accounts` (or `users`) | GSSAPI; SOCKS5 and SOCKS 4 `BIND`; `accounts` with `noauth`; an `auth` other than `noauth` or `password`; an absent or `null` `udp` reads `false`, as in Xray-core |
+| `http` | HTTP `CONNECT` and plain HTTP forwarding, including `allowTransparent` origin-form requests with `Host`, `accounts` (Basic), timeout-shaped policy, `userLevel`, sniffing | — |
 | `tun` | Platform packet boundary or registered fd; port may be omitted | Platform interface creation and routes are host responsibilities |
 | `dokodemo-door` (alias `tunnel`) | Without `followRedirect`: a [forwarder](#dokodemo-door-forwarder) of TCP and/or UDP on one port to `address`:`port`, `portMap` for its own port, `userLevel`, sniffing. With it: [Linux TPROXY](#v08-linux-tproxy-inbound) | REDIRECT mode; UNIX sockets; port ranges and lists; `portMap` keys for other ports; listening beyond loopback without `allowUnauthenticatedLan` |
 
@@ -1000,11 +1000,10 @@ association, so it cannot use this password-protected UDP path. See the
 `"udp": false` refuses `UDP ASSOCIATE` as Xray-core does: the reply is
 `REP = 0x07` (command not supported) with a `0.0.0.0:0` bind address, no relay
 socket is created, nothing is dialed, and the control connection is closed.
-Under `password` the refusal follows a successful login. `CONNECT` is
-unaffected. An absent `udp` still accepts `UDP ASSOCIATE`, while Xray-core
-treats it as `false`; set `udp` explicitly in profiles shared with Xray-core.
-Whether to adopt Xray-core's default is an
-[open compatibility question](xray-core-differences.md#socks-inbound-udp-false-and-the-absent-default).
+An absent or `null` `udp` reads as `false` by Go's boolean decoding and
+refuses the same way, so profiles that need UDP set `"udp": true`
+explicitly. Under `password` the refusal follows a successful login.
+`CONNECT` is unaffected, and the explicit `true` case relays as before.
 
 `ip` names where the `UDP ASSOCIATE` relay binds and where the reply sends the
 client, as in Xray-core; without it the relay takes the local IP of the
@@ -1084,7 +1083,10 @@ server does:
   forwards it. Each request is routed on its own, as protocol `http/1.1` and
   without sniffing, since Xray-core gives it a context without the inbound's
   sniffing settings. A target without a port goes to port 443 for `https`
-  and 80 otherwise.
+  and 80 otherwise. With `allowTransparent: true`, an origin-form target such
+  as `GET /path HTTP/1.1` is forwarded too, with its destination taken from
+  the request's `Host` header and port 80 by default; an absolute target's
+  URL host still wins over the `Host` header.
 - The request goes on as Go's `Request.Write` writes it: the target's path
   and query, `Host` from the target in Punycode, any `User-Agent`, the
   body's length or chunking, `Connection: close`, and the other headers in
@@ -1103,7 +1105,11 @@ server does:
   not a token, such as `Transfer-Encoding : chunked`, is not forwarded, as
   Go's `Header.writeSubset` leaves it out.
 - A request that names no host, such as `GET / HTTP/1.1`, gets Xray's
-  `400 Bad Request` with `Connection: close` and `Proxy-Connection: close`.
+  `400 Bad Request` with `Connection: close` and `Proxy-Connection: close`
+  when `allowTransparent` is off. With it on, an origin-form request with an
+  absent or empty `Host` leaves an empty domain authority that routing
+  handles (freedom answers 503, while a blackhole can answer 403); a
+  malformed host authority closes the connection without a reply.
 - Chunked bodies are decoded and chunked again. Go merges chunks whose
   headers it has already buffered, so chunk boundaries can differ from
   Xray-core's; the bytes they carry do not.
@@ -1113,7 +1119,11 @@ The HTTP inbound reads `accounts` as Xray-core does, or `users` when
 account is an object of a `user` and a `pass`, any strings, an absent or
 `null` field reading as empty. A later account replaces an earlier one with
 the same `user`. xray-rust takes at most 64 accounts, as for SOCKS; Xray-core
-has no limit.
+has no limit. `allowTransparent` is a Go boolean: absent or `null` reads
+false, and true admits origin-form plain requests using their `Host` header
+(an absent or empty `Host` becomes an empty domain authority, as Go's
+`ParseHost` reads it), while false keeps the 400 for them; HTTP on a SOCKS port
+has it false.
 
 Common fields are `tag`, `protocol`, `listen`, `port`, `settings`, and
 `sniffing`. `port` is one port: a number from 0 to 65535 or, as Xray-core's
@@ -1629,9 +1639,17 @@ on, for example after a first set of rules chose to treat it apart.
 
 - `settings` may be absent or `null`, and `inboundTag` a string or `null`; an
   absent or `null` tag is empty, as in Xray-core. Unknown fields are refused.
-- Routing again keeps the connection's source, local address and user, but
-  not the protocol or `attrs` that sniffing found, since Xray-core's loopback
-  starts a new session content.
+- `sniffing` reads as an inbound's and, when enabled, sniffs the connection
+  before routing it again: `destOverride`, `domainsExcluded`/`ipsExcluded`,
+  `metadataOnly` and `routeOnly` follow the inbound sniffer's rules. The
+  sniffed protocol and HTTP attributes route the next hop, and a destination
+  override changes the route and (unless `routeOnly`) dial target; bytes read
+  for sniffing are preserved and sent to the final outbound. TCP and UDP
+  client flows (SOCKS/HTTP/TUN/reverse bridge), including TUN QUIC sniffing,
+  use this path; each loopback sniffs with its own settings.
+- Routing again keeps the connection's source, local address and user; the
+  previous hop's protocol or `attrs` do not survive, since Xray-core's
+  loopback starts a new session content before its own sniffing.
 - It checks the address the connection goes to. When sniffing with
   `routeOnly` found a domain, routing again sees that domain beside the IP,
   as the first routing did: Xray-core's loopback dispatches the same outbound
@@ -1651,8 +1669,6 @@ Differences from Xray-core:
 - A connection may pass at most 8 loopbacks in a row; a longer chain, such as
   a loopback that routes back to itself, fails it. Xray-core sets no limit
   and, on a loop, recurses until it runs out of stack and exits.
-- The loopback's own `sniffing` is read as an inbound's, but enabling it is
-  refused for now; Xray-core sniffs the connection again with it.
 
 ### VLESS reverse proxy
 

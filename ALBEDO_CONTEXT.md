@@ -56,8 +56,7 @@
 - нет потоковых шифров Shadowsocks и `none`, legacy VMess, серверных
   прокси-протоколов; нет общих HTTP/2, QUIC и KCP-транспортов вне заявленных;
 - нет серверной reverse-прокси, observatory command/API, regex `leastLoad`,
-  HTTP transparent proxy inbound, полной семантики Xray DNS/policy/statistics/
-  sniffing;
+  полной семантики Xray DNS/policy/statistics/sniffing;
 - проект до 1.0: API и поведение могут меняться.
 
 ## Структура

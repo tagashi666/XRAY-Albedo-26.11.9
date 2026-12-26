@@ -810,7 +810,7 @@ async fn v08_carrier_a_udp_name_server_answers_through_a_dialer_proxy_chain() {
     let hop_outbound = json!({"tag":"hop","protocol":"vless",
         "settings":vless_settings("127.0.0.1", hop.addr.port(), "")});
     let config = json!({
-        "inbounds":[{"protocol":"socks","tag":"socks-in","listen":"127.0.0.1","port":0}],
+        "inbounds":[{"protocol":"socks","tag":"socks-in","listen":"127.0.0.1","port":0,"settings":{"udp":true}}],
         "dns":{"tag":"dns-in","queryStrategy":"UseIPv4",
             "servers":[{"address":"127.0.0.1","port":name_server.port()}]},
         "routing":{"rules":[{"inboundTag":["dns-in"],"outboundTag":"proxy"},

@@ -1048,7 +1048,7 @@ fn rejects_dns_outbound_rule_count_above_global_budget() {
 }
 
 #[test]
-fn parses_socks_inbound_with_udp_enabled() {
+fn parses_socks_inbound_with_udp_true() {
     let raw = r#"{
         "inbounds": [
             {
@@ -1068,7 +1068,10 @@ fn parses_socks_inbound_with_udp_enabled() {
 
     assert_eq!(
         parsed.config.inbounds[0].protocol,
-        InboundProtocol::Socks(Default::default())
+        InboundProtocol::Socks(SocksInboundSettings {
+            udp: true,
+            ..SocksInboundSettings::default()
+        })
     );
     assert!(parsed.diagnostics.is_empty());
 }
@@ -1116,7 +1119,7 @@ fn parses_socks_inbound_password_accounts_without_leaking_them() {
 }
 
 #[test]
-fn parses_socks_inbound_udp_flag_and_keeps_absent_udp_enabled() {
+fn parses_socks_inbound_udp_flag_and_defaults_absent_to_false() {
     let password = r#""auth": "password", "accounts": [{ "user": "synthetic-user", "pass": "synthetic-pass" }]"#;
     for (extra, udp, requires_password) in [
         (r#""settings": { "udp": false }"#.to_owned(), false, false),
@@ -1125,20 +1128,24 @@ fn parses_socks_inbound_udp_flag_and_keeps_absent_udp_enabled() {
             true,
             false,
         ),
-        // Xray-core reads an absent `udp` as false; this runtime keeps UDP
-        // ASSOCIATE enabled, as before, until that default is decided.
+        // Xray-core reads an absent or `null` `udp` as false.
         (
             r#""settings": { "auth": "noauth" }"#.to_owned(),
-            true,
+            false,
             false,
         ),
-        (String::new(), true, false),
+        (
+            r#""settings": { "auth": "noauth", "udp": null }"#.to_owned(),
+            false,
+            false,
+        ),
+        (String::new(), false, false),
         (
             format!(r#""settings": {{ {password}, "udp": false }}"#),
             false,
             true,
         ),
-        (format!(r#""settings": {{ {password} }}"#), true, true),
+        (format!(r#""settings": {{ {password} }}"#), false, true),
     ] {
         let parsed =
             parse_xray_json_legacy(&raw_with_inbound_extra(&extra)).expect("config should parse");
@@ -1150,7 +1157,7 @@ fn parses_socks_inbound_udp_flag_and_keeps_absent_udp_enabled() {
         assert_eq!(socks.auth.requires_password(), requires_password, "{extra}");
         assert!(parsed.diagnostics.is_empty(), "{extra}");
     }
-    assert!(SocksInboundSettings::default().udp);
+    assert!(!SocksInboundSettings::default().udp);
 }
 
 #[test]
@@ -8639,13 +8646,13 @@ fn socks_accounts_read_as_xray_core_reads_them() {
         panic!("expected a socks inbound");
     };
     assert_eq!(socks.auth, SocksInboundAuth::NoAuth);
-    assert!(socks.udp);
-    // A null `udp` keeps UDP enabled, as an absent one does.
+    assert!(!socks.udp);
+    // A null `udp` reads false, as an absent one does.
     let parsed = parse_xray_json_legacy(&raw_with_socks_settings(r#""udp": null"#)).unwrap();
     let InboundProtocol::Socks(socks) = &parsed.config.inbounds[0].protocol else {
         panic!("expected a socks inbound");
     };
-    assert!(socks.udp);
+    assert!(!socks.udp);
 }
 
 #[test]

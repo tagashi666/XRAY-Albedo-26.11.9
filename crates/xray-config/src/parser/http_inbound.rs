@@ -22,8 +22,20 @@ impl Parser<'_> {
             .is_some_and(|value| !value.is_null());
         let accounts = self.parse_http_accounts(settings, "accounts", &path, accounts_given);
         let users = self.parse_http_accounts(settings, "users", &path, !accounts_given);
+        let allow_transparent = match settings.get("allowTransparent") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                self.error(
+                    format!("{path}.allowTransparent"),
+                    "field `allowTransparent` must be a boolean",
+                );
+                false
+            }
+        };
         HttpInboundSettings {
             accounts: accounts.or(users).unwrap_or_default(),
+            allow_transparent,
         }
     }
 

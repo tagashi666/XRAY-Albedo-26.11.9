@@ -17,6 +17,13 @@ async fn request(raw: &[u8]) -> Result<PlainHttpRequest, PlainHttpError> {
     PlainHttpRequest::new(&head)
 }
 
+async fn transparent(raw: &[u8]) -> Result<PlainHttpRequest, PlainHttpError> {
+    let head = read_http_request_head(&mut Cursor::new(raw.to_vec()))
+        .await
+        .expect("the head parses");
+    PlainHttpRequest::new_with_transparent(&head, true)
+}
+
 async fn forwarded(raw: &str) -> String {
     let head = request(raw.as_bytes())
         .await
@@ -113,6 +120,56 @@ async fn requests_go_on_as_go_writes_them() {
     ] {
         assert_eq!(forwarded(raw).await, sent, "{raw:?}");
     }
+}
+
+#[tokio::test]
+async fn transparent_forwards_origin_form_with_host_and_absolute_target_wins() {
+    let origin = transparent(
+        b"GET /a%20b?q=1 HTTP/1.1\r\nHost: Example.COM:8080\r\nUser-Agent: test\r\nProxy-Connection: keep-alive\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert!(origin.keep_alive);
+    assert_eq!(
+        String::from_utf8(origin.forwarded_head()).unwrap(),
+        "GET /a%20b?q=1 HTTP/1.1\r\nHost: Example.COM:8080\r\nUser-Agent: test\r\nConnection: close\r\n\r\n"
+    );
+
+    // An absolute target keeps its own host over the Host header even when
+    // transparent mode is enabled, as Go's ReadRequest sets request.Host.
+    let absolute = transparent(
+        b"GET http://origin.example:8081/p HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(absolute.forwarded_head()).unwrap(),
+        "GET /p HTTP/1.1\r\nHost: origin.example:8081\r\nConnection: close\r\n\r\n"
+    );
+
+    // Without Host the origin authority is empty, as Go forwards it: the
+    // routed outbound decides whether that fails.
+    for raw in [
+        &b"GET /x HTTP/1.1\r\n\r\n"[..],
+        b"GET /x HTTP/1.1\r\nHost: \r\n\r\n",
+    ] {
+        let request = transparent(raw).await.unwrap();
+        assert_eq!(
+            request.destination.addr,
+            xray_routing::TargetAddr::Domain(String::new())
+        );
+        assert_eq!(request.destination.port, 80);
+        assert_eq!(
+            String::from_utf8(request.forwarded_head()).unwrap(),
+            "GET /x HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n"
+        );
+    }
+    // A host that is not a valid authority is malformed, as Go's ParseHost
+    // refuses it.
+    assert_eq!(
+        transparent(b"GET /x HTTP/1.1\r\nHost: bad host\r\n\r\n").await,
+        Err(PlainHttpError::Malformed)
+    );
 }
 
 #[tokio::test]

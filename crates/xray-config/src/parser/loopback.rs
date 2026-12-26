@@ -25,18 +25,10 @@ impl Parser<'_> {
         let inbound_tag =
             self.nullable_string_at(settings, "inboundTag", format!("{path}.inboundTag"));
         let sniffing_path = format!("{path}.sniffing");
-        if self
-            .parse_sniffing(settings.get("sniffing"), &sniffing_path)
-            .is_some()
-        {
-            self.error(
-                sniffing_path,
-                "loopback sniffing is not supported yet; leave it disabled",
-            );
-            return None;
-        }
+        let sniffing = self.parse_sniffing(settings.get("sniffing"), &sniffing_path);
         Some(LoopbackOutboundSettings {
             inbound_tag: inbound_tag?.to_owned(),
+            sniffing,
         })
     }
 }

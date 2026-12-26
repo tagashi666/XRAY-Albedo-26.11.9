@@ -151,16 +151,13 @@ impl PortMapper {
             config,
             external: Mutex::new(None),
         };
-        mapper
-            .renew()
-            .await
-            .map_err(|error| {
-                if error.starts_with("add port mapping failed") {
-                    PortMapError::AddPortMapping(error)
-                } else {
-                    PortMapError::ExternalAddress(error)
-                }
-            })?;
+        mapper.renew().await.map_err(|error| {
+            if error.starts_with("add port mapping failed") {
+                PortMapError::AddPortMapping(error)
+            } else {
+                PortMapError::ExternalAddress(error)
+            }
+        })?;
         Ok(mapper)
     }
 

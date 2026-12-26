@@ -535,7 +535,7 @@
         "sniffing"
       ],
       "id": "LOOPBACK_SETTINGS",
-      "notes": "Absent or null settings, or a null inboundTag, mean the empty tag. The handler never dials: it routes the connection again as if it came from an inbound with that tag, keeping its source, local address and user but no sniffed protocol or attrs, by the address the connection goes to and without routing's DNS lookups. Up to 8 loopbacks in a row; a longer chain fails the connection, where Xray-core recurses until it crashes. sniffing reads as an inbound's; enabling it is refused for now."
+      "notes": "Absent or null settings, or a null inboundTag, mean the empty tag. The handler never dials: it routes the connection again as if it came from an inbound with that tag, keeping its source, local address and user but not sniffed protocol or attrs from the previous route, by the address the connection goes to and without routing's DNS lookups. Up to 8 loopbacks in a row; a longer chain fails the connection, where Xray-core recurses until it crashes. sniffing reads as an inbound's; when enabled the loopback sniffs the connection before routing it again, as Xray-core does."
     },
     {
       "context": "$.outbounds[].settings (blackhole)",
@@ -1067,7 +1067,7 @@
         "allowUnauthenticatedLan"
       ],
       "id": "HTTP_SETTINGS",
-      "notes": "accounts (or users, read only when accounts is absent or null) lists at most 64 accounts, of which a request must name one; an empty list needs none. allowTransparent cannot be true. timeout is accepted for compatibility."
+      "notes": "accounts (or users, read only when accounts is absent or null) lists at most 64 accounts, of which a request must name one; an empty list needs none. allowTransparent admits plain requests with an origin-form target using Host (absent or empty Host leaves an empty domain authority as Go does), where Xray's HTTP inbound forwards or routes them; absent or null reads false. timeout is accepted for compatibility."
     },
     {
       "context": "$.outbounds[].settings (http)",
@@ -1487,7 +1487,7 @@
         "allowUnauthenticatedLan"
       ],
       "id": "SOCKS_SETTINGS",
-      "notes": "auth is noauth (default) or password; other values are refused, where Xray-core reads them as noauth. users is Xray-core's other name for accounts, which replaces it unless null. password requires 1..64 accounts and makes the inbound offer only RFC 1929 username/password; accounts must be empty or absent with noauth. udp false refuses UDP ASSOCIATE with REP 0x07 as Xray-core does; an absent or null udp keeps it enabled, unlike Xray-core. ip is ignored; userLevel is parsed."
+      "notes": "auth is noauth (default) or password; other values are refused, where Xray-core reads them as noauth. users is Xray-core's other name for accounts, which replaces it unless null. password requires 1..64 accounts and makes the inbound offer only RFC 1929 username/password; accounts must be empty or absent with noauth. udp false refuses UDP ASSOCIATE with REP 0x07 as Xray-core does; an absent or null udp also reads false. ip is ignored; userLevel is parsed."
     },
     {
       "context": "$.outbounds[].settings (socks)",

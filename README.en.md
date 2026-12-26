@@ -98,7 +98,6 @@ hopping for Hysteria 2 and XHTTP over HTTP/3.
 - The server side of the reverse proxy, `observatory` command/API services,
   regex `leastLoad` costs, and outbound chaining outside the documented
   transport-layer TCP subset.
-- HTTP transparent proxy inbound mode.
 - Full Xray DNS, policy/statistics, sniffing and routing semantics.
 
 ## Quick start

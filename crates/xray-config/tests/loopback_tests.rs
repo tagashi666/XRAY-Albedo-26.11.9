@@ -50,8 +50,27 @@ fn loopback_settings_read_as_xray_core_reads_them() {
     ] {
         let outbound = json!({"protocol": "loopback",
             "settings": {"inboundTag": "again", "sniffing": sniffing}});
-        assert_eq!(tag(outbound), "again");
+        assert_eq!(tag(outbound.clone()), "again");
+        assert!(settings(outbound).sniffing.is_none());
     }
+    // Enabled sniffing is stored for the loopback to apply before routing
+    // again, with the settings an inbound's sniffing reads.
+    let parsed = settings(json!({"protocol": "loopback", "settings": {
+        "inboundTag": "again",
+        "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "routeOnly": true}
+    }}));
+    let sniffing = parsed
+        .sniffing
+        .expect("enabled loopback sniffing is stored");
+    assert!(sniffing.enabled);
+    assert!(sniffing.route_only);
+    assert_eq!(
+        sniffing.dest_override,
+        vec![
+            xray_config::SniffingDestination::Http,
+            xray_config::SniffingDestination::Tls,
+        ]
+    );
 }
 
 #[test]
@@ -73,11 +92,6 @@ fn loopback_settings_reject_what_the_parser_refuses() {
         (
             json!({"protocol": "loopback", "settings": {"sniffing": {"destOverride": ["ftp"]}}}),
             format!("{base}.sniffing.destOverride[0]"),
-        ),
-        // Enabled sniffing is not supported yet.
-        (
-            json!({"protocol": "loopback", "settings": {"sniffing": {"enabled": true}}}),
-            format!("{base}.sniffing"),
         ),
     ] {
         assert_eq!(rejection(outbound.clone()), path, "{outbound}");

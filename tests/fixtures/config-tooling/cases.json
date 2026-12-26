@@ -1129,8 +1129,7 @@
     },
     {
       "name": "transparent-http",
-      "accepted": false,
-      "errorPath": "$.inbounds[1].settings.allowTransparent",
+      "accepted": true,
       "base": "loopback-policy",
       "set": {
         "/inbounds/1/settings/allowTransparent": true
@@ -2884,8 +2883,7 @@
     },
     {
       "name": "loopback-sniffing-enabled",
-      "accepted": false,
-      "errorPath": "$.outbounds[1].settings.sniffing",
+      "accepted": true,
       "base": "loopback-routing",
       "set": {
         "/outbounds/1/settings/sniffing": {

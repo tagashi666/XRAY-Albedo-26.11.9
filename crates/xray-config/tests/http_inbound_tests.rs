@@ -121,3 +121,26 @@ fn accounts_read_as_xray_core_reads_them() {
         "$.inbounds[0].settings.accounts"
     );
 }
+
+#[test]
+fn allow_transparent_reads_as_xray_core_reads_it() {
+    for (value, expected) in [
+        (json!({}), false),
+        (json!({"allowTransparent": false}), false),
+        (json!({"allowTransparent": true}), true),
+        // encoding/json leaves a bool alone when the token is null.
+        (json!({"allowTransparent": null}), false),
+    ] {
+        assert_eq!(settings(value).allow_transparent, expected);
+    }
+    for value in [
+        json!({"allowTransparent": "yes"}),
+        json!({"allowTransparent": 1}),
+    ] {
+        assert_eq!(
+            rejection(value.clone()),
+            "$.inbounds[0].settings.allowTransparent",
+            "{value}"
+        );
+    }
+}

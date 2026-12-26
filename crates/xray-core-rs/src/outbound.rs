@@ -705,6 +705,24 @@ pub(crate) struct SelectedUdpSessionOutbound {
     pub(crate) node: OutboundNodeId,
 }
 
+/// A TCP session routed through any loopback outbounds, including their own
+/// `sniffing`, with the final route and dial targets.
+#[derive(Debug, Clone)]
+pub(crate) struct LoopbackTcpRouted {
+    pub(crate) selected: SelectedTcpSessionOutbound,
+    pub(crate) route_target: Target,
+    pub(crate) dial_target: Target,
+}
+
+/// A UDP session routed through any loopback outbounds, including their own
+/// `sniffing`, with the final route and dial targets.
+#[derive(Debug, Clone)]
+pub(crate) struct LoopbackUdpRouted {
+    pub(crate) selected: SelectedUdpSessionOutbound,
+    pub(crate) route_target: Target,
+    pub(crate) dial_target: Target,
+}
+
 impl DnsOutbound {
     #[cfg(test)]
     pub(crate) fn new(settings: DnsOutboundSettings) -> Self {
@@ -2400,8 +2418,17 @@ impl OutboundGraph {
     /// The `inboundTag` a loopback outbound routes its connections from
     /// again, or `None` for any other node.
     fn loopback_inbound_tag(&self, id: OutboundNodeId) -> Option<&str> {
+        self.loopback_settings(id)
+            .map(|settings| settings.inbound_tag.as_str())
+    }
+
+    /// A loopback outbound's settings, including its own `sniffing`.
+    fn loopback_settings(
+        &self,
+        id: OutboundNodeId,
+    ) -> Option<&xray_config::LoopbackOutboundSettings> {
         match &self.configured_outbound(id)?.settings {
-            OutboundSettings::Loopback(settings) => Some(&settings.inbound_tag),
+            OutboundSettings::Loopback(settings) => Some(settings),
             _ => None,
         }
     }
@@ -3799,6 +3826,17 @@ impl OutboundRouter {
         self.factory.graph()
     }
 
+    /// Whether any configured loopback outbound has its own `sniffing`.
+    pub(crate) fn has_loopback_sniffing(&self) -> bool {
+        self.graph().nodes().iter().any(|node| {
+            matches!(&node.kind(), OutboundNodeKind::Loopback)
+                && self
+                    .graph()
+                    .loopback_settings(node.id())
+                    .is_some_and(|settings| settings.sniffing.is_some())
+        })
+    }
+
     pub fn factory(&self) -> &OutboundFactory {
         self.factory.as_ref()
     }
@@ -4035,6 +4073,7 @@ impl OutboundRouter {
     /// Selects the outbound of a TCP session routed by `target` that goes to
     /// `dial_target`. With `routeOnly` the two differ, and rules see the domain
     /// of the first beside the IP of the second.
+    #[cfg(test)]
     pub(crate) async fn select_tcp_session_outbound_with_tag_and_resolver(
         &self,
         route: &RouteContext<'_>,
@@ -4047,6 +4086,81 @@ impl OutboundRouter {
             .select_session_node_with_resolver(route, target, dial_target, dns_resolver)
             .await?;
         self.tcp_session_outbound_for_node(node, include_tag)
+    }
+
+    /// Selects a TCP session route, stopping at a loopback that has its own
+    /// `sniffing` so the handler can sniff the flow before routing continues.
+    /// A loopback without sniffing still re-routes synchronously as before;
+    /// loopback hops never perform DNS lookups.
+    pub(crate) async fn select_tcp_session_outbound_with_loopback_sniffing(
+        &self,
+        route: &RouteContext<'_>,
+        target: &Target,
+        dial_target: &Target,
+        include_tag: bool,
+        dns_resolver: &dyn DnsResolver,
+        mut sniffer: Option<&mut dyn crate::sniffing::TcpLoopbackSniffer>,
+    ) -> Result<LoopbackTcpRouted, CoreError> {
+        let policy = self.routing_policy_state();
+        let mut route_target = target.clone();
+        let mut dial_target = dial_target.clone();
+        let mut node = self
+            .select_one_node_with_resolver_in_policy(
+                &policy,
+                route,
+                &route_target,
+                &dial_target,
+                dns_resolver,
+            )
+            .await?;
+        let mut hops = 0usize;
+        loop {
+            let Some(loopback) = self.graph().loopback_settings(node).cloned() else {
+                let selected = self.tcp_session_outbound_for_node(node, include_tag)?;
+                return Ok(LoopbackTcpRouted {
+                    selected,
+                    route_target,
+                    dial_target,
+                });
+            };
+            if hops >= MAX_LOOPBACK_HOPS {
+                return Err(CoreError::LoopbackChainTooLong(MAX_LOOPBACK_HOPS));
+            }
+            hops += 1;
+            let mut protocol: Option<String> = None;
+            let mut attributes: Option<xray_config::ContentAttributes> = None;
+            if let Some(config) = loopback.sniffing.as_ref().filter(|config| {
+                crate::sniffing::should_sniff_tcp(Some(config), policy.sniffed_routing.tcp())
+            }) {
+                if let Some(sniffer) = sniffer.as_deref_mut() {
+                    let sniffed = sniffer
+                        .sniff_loopback(config, &dial_target, policy.sniffed_routing.attributes)
+                        .await;
+                    attributes = sniffed.attributes;
+                    if let Some(sniffed) = sniffed.sniffed {
+                        protocol = Some(sniffed.protocol.name().to_owned());
+                        if let Some(target) = sniffed.target {
+                            route_target = target.route_target;
+                            dial_target = target.dial_target;
+                        }
+                    }
+                }
+            }
+            let again = RouteContext {
+                inbound_tag: Some(loopback.inbound_tag.as_str()),
+                protocol: protocol.as_deref(),
+                attributes: attributes.as_ref(),
+                ..*route
+            };
+            node = self.route_once_in_policy(
+                &policy,
+                &again,
+                target_domain(&route_target).or(target_domain(&dial_target)),
+                target_ip(&dial_target),
+                Some(target_network(&dial_target)),
+                Some(dial_target.port),
+            )?;
+        }
     }
 
     pub(crate) fn tcp_session_outbound_for_node(
@@ -4288,6 +4402,7 @@ impl OutboundRouter {
     /// Selects the outbound of a UDP session routed by `target` that goes to
     /// `dial_target`. With `routeOnly` the two differ, and rules see the domain
     /// of the first beside the IP of the second.
+    #[cfg(test)]
     pub(crate) async fn select_udp_session_outbound_with_tag_and_resolver(
         &self,
         route: &RouteContext<'_>,
@@ -4300,6 +4415,75 @@ impl OutboundRouter {
             .select_session_node_with_resolver(route, target, dial_target, dns_resolver)
             .await?;
         self.udp_session_outbound_for_node(node, include_tag)
+    }
+
+    /// Selects a UDP session route through loopbacks, sniffing with each
+    /// loopback's own `sniffing` before routing continues. As for TCP, the
+    /// initial hop resolves through DNS while loopback hops do not.
+    pub(crate) async fn select_udp_session_outbound_with_loopback_sniffing(
+        &self,
+        route: &RouteContext<'_>,
+        target: &Target,
+        dial_target: &Target,
+        include_tag: bool,
+        dns_resolver: &dyn DnsResolver,
+        mut sniffer: Option<&mut dyn crate::sniffing::UdpLoopbackSniffer>,
+    ) -> Result<LoopbackUdpRouted, CoreError> {
+        let policy = self.routing_policy_state();
+        let mut route_target = target.clone();
+        let mut dial_target = dial_target.clone();
+        let mut node = self
+            .select_one_node_with_resolver_in_policy(
+                &policy,
+                route,
+                &route_target,
+                &dial_target,
+                dns_resolver,
+            )
+            .await?;
+        let mut hops = 0usize;
+        loop {
+            let Some(loopback) = self.graph().loopback_settings(node).cloned() else {
+                let selected = self.udp_session_outbound_for_node(node, include_tag)?;
+                return Ok(LoopbackUdpRouted {
+                    selected,
+                    route_target,
+                    dial_target,
+                });
+            };
+            if hops >= MAX_LOOPBACK_HOPS {
+                return Err(CoreError::LoopbackChainTooLong(MAX_LOOPBACK_HOPS));
+            }
+            hops += 1;
+            let mut protocol: Option<String> = None;
+            if let Some(config) = loopback.sniffing.as_ref().filter(|config| {
+                crate::sniffing::should_sniff_udp(Some(config), policy.sniffed_routing.protocol)
+            }) {
+                if let Some(sniffer) = sniffer.as_deref_mut() {
+                    if let Some(sniffed) = sniffer.sniff_loopback(config, &dial_target).await {
+                        protocol = Some(sniffed.protocol.name().to_owned());
+                        if let Some(target) = sniffed.target {
+                            route_target = target.route_target;
+                            dial_target = target.dial_target;
+                        }
+                    }
+                }
+            }
+            let again = RouteContext {
+                inbound_tag: Some(loopback.inbound_tag.as_str()),
+                protocol: protocol.as_deref(),
+                attributes: None,
+                ..*route
+            };
+            node = self.route_once_in_policy(
+                &policy,
+                &again,
+                target_domain(&route_target).or(target_domain(&dial_target)),
+                target_ip(&dial_target),
+                Some(target_network(&dial_target)),
+                Some(dial_target.port),
+            )?;
+        }
     }
 
     pub(crate) fn udp_session_outbound_for_node(
@@ -4533,18 +4717,15 @@ impl OutboundRouter {
         // A `routeOnly` sniffed domain routes with the IP still dialed, as
         // Xray-core keeps `ob.Target` beside `ob.RouteTarget`. A fake IP has
         // already given way to its domain in `dial_target`, as there.
-        let node = match select_routed_target_with_resolver(
-            &policy.routing,
-            route,
-            target,
-            target_ip(dial_target),
-            dns_resolver,
-        )
-        .await?
-        {
-            Some(target) => self.node_for_target(target)?,
-            None => self.select_default_configured_node()?,
-        };
+        let node = self
+            .select_one_node_with_resolver_in_policy(
+                policy,
+                route,
+                target,
+                dial_target,
+                dns_resolver,
+            )
+            .await?;
         // A loopback's connection is the same Xray-core outbound session, so
         // the `routeOnly` domain in `ob.RouteTarget` routes it again too.
         self.follow_loopbacks(
@@ -4556,6 +4737,31 @@ impl OutboundRouter {
             Some(target_network(dial_target)),
             Some(dial_target.port),
         )
+    }
+
+    async fn select_one_node_with_resolver_in_policy(
+        &self,
+        policy: &RoutingPolicyState,
+        route: &RouteContext<'_>,
+        target: &Target,
+        dial_target: &Target,
+        dns_resolver: &dyn DnsResolver,
+    ) -> Result<OutboundNodeId, CoreError> {
+        // A `routeOnly` sniffed domain routes with the IP still dialed, as
+        // Xray-core keeps `ob.Target` beside `ob.RouteTarget`. A fake IP has
+        // already given way to its domain in `dial_target`, as there.
+        match select_routed_target_with_resolver(
+            &policy.routing,
+            route,
+            target,
+            target_ip(dial_target),
+            dns_resolver,
+        )
+        .await?
+        {
+            Some(target) => self.node_for_target(target),
+            None => self.select_default_configured_node(),
+        }
     }
 
     fn select_configured_node_direct(

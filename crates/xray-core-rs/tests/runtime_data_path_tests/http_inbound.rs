@@ -10,6 +10,8 @@ const HTTP_INBOUND_CONFIG: &str = r#"{
         {"tag": "auth-in", "protocol": "http", "listen": "127.0.0.1", "port": 0,
          "settings": {"accounts": [{"user": "alice", "pass": "secret"},
                                    {"user": "bob", "pass": "secret"}]}},
+        {"tag": "transparent-in", "protocol": "http", "listen": "127.0.0.1", "port": 0,
+         "settings": {"allowTransparent": true}},
         {"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": 0}
     ],
     "outbounds": [
@@ -224,6 +226,88 @@ async fn plain_requests_are_forwarded_as_xray_core_forwards_them() {
                 );
             }
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transparent_http_inbound_forwards_origin_form_requests() {
+    timeout(Duration::from_secs(15), async {
+        let core = start_http_inbound_core().await;
+        let transparent = core.inbound_addr(Some("transparent-in")).unwrap();
+        let mut client = TcpStream::connect(transparent).await.unwrap();
+
+        let (origin, sent) = spawn_origin(ORIGIN_OK).await;
+        client
+            .write_all(
+                format!(
+                    "GET /first?q=1 HTTP/1.1\r\nHost: {origin}\r\nUser-Agent: test\r\nProxy-Connection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_response(&mut client, 2).await,
+            (KEPT_OK.to_owned(), b"ok".to_vec())
+        );
+        assert_eq!(
+            String::from_utf8(sent.await.unwrap()).unwrap(),
+            format!(
+                "GET /first?q=1 HTTP/1.1\r\nHost: {origin}\r\nUser-Agent: test\r\nConnection: close\r\n\r\n"
+            )
+        );
+
+        // An absolute target still wins over the Host header.
+        let (absolute, sent_absolute) = spawn_origin(ORIGIN_OK).await;
+        client
+            .write_all(
+                format!(
+                    "GET http://{absolute}/absolute HTTP/1.1\r\nHost: ignored.example\r\nProxy-Connection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_response(&mut client, 2).await,
+            (KEPT_OK.to_owned(), b"ok".to_vec())
+        );
+        assert_eq!(
+            String::from_utf8(sent_absolute.await.unwrap()).unwrap(),
+            format!("GET /absolute HTTP/1.1\r\nHost: {absolute}\r\nConnection: close\r\n\r\n")
+        );
+
+        // Without a Host the empty authority routes by its port 80, which
+        // this test config sends to a blackhole.
+        let (_, head) = http_proxy_head(transparent, "GET /missing HTTP/1.1\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transparent_missing_host_follows_xray_503_on_freedom() {
+    timeout(Duration::from_secs(15), async {
+        let config = parse_xray_json(
+            r#"{
+                "inbounds": [{"tag": "transparent", "protocol": "http", "listen": "127.0.0.1",
+                    "port": 0, "settings": {"allowTransparent": true}}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            }"#,
+        )
+        .expect("synthetic transparent HTTP config parses")
+        .config;
+        let mut core = Core::new(config).unwrap();
+        core.start().await.unwrap();
+        let transparent = core.inbound_addr(Some("transparent")).unwrap();
+        let (_, head) = http_proxy_head(transparent, "GET /missing HTTP/1.1\r\n\r\n").await;
+        assert_eq!(
+            head,
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nProxy-Connection: close\r\nContent-Length: 0\r\n\r\n"
+        );
     })
     .await
     .unwrap();

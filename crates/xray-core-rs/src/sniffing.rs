@@ -10,6 +10,105 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use xray_config::{go_lowercase, ContentAttributes, InboundSniffingConfig, SniffingDestination};
 use xray_routing::{Target, TargetAddr};
+
+/// A TCP flow's source of more bytes for a loopback's own `sniffing`.
+///
+/// The flow's handler owns the stream and any bytes already read for its
+/// inbound sniffer; a loopback asks this source to sniff those bytes and, when
+/// they are not enough, read more before routing the connection again.
+#[async_trait::async_trait]
+pub(crate) trait TcpLoopbackSniffer: Send {
+    async fn sniff_loopback(
+        &mut self,
+        config: &InboundSniffingConfig,
+        original: &Target,
+        record_attributes: bool,
+    ) -> TcpSniffed;
+}
+
+/// A loopback sniffer over an async byte stream and the payload already read
+/// from it. Newly read bytes are appended to `payload` and later sent on by
+/// the flow's outbound.
+pub(crate) struct StreamLoopbackSniffer<'a, S> {
+    pub stream: &'a mut S,
+    pub payload: &'a mut Vec<u8>,
+}
+
+#[async_trait::async_trait]
+impl<S: tokio::io::AsyncRead + Unpin + Send> TcpLoopbackSniffer for StreamLoopbackSniffer<'_, S> {
+    async fn sniff_loopback(
+        &mut self,
+        config: &InboundSniffingConfig,
+        original: &Target,
+        record_attributes: bool,
+    ) -> TcpSniffed {
+        crate::socks::sniff_tcp_payload_into(
+            self.stream,
+            self.payload,
+            config,
+            original,
+            record_attributes,
+        )
+        .await
+    }
+}
+
+/// A loopback sniffer over bytes a handler already serialized, as the HTTP
+/// inbound's plain request forwarding produces its outgoing request head.
+pub(crate) struct SliceLoopbackSniffer<'a> {
+    pub payload: &'a [u8],
+}
+
+#[async_trait::async_trait]
+impl TcpLoopbackSniffer for SliceLoopbackSniffer<'_> {
+    async fn sniff_loopback(
+        &mut self,
+        config: &InboundSniffingConfig,
+        original: &Target,
+        record_attributes: bool,
+    ) -> TcpSniffed {
+        sniff_tcp_initial_payload(config, original, self.payload, true, record_attributes).done()
+    }
+}
+
+/// A UDP flow's source of datagrams for a loopback's own `sniffing`.
+///
+/// The flow keeps its first datagram and any datagrams already buffered for
+/// replay; a loopback's UDP sniffer re-reads those and may wait for more from
+/// the flow's ingress, as Xray-core's loopback does.
+#[async_trait::async_trait]
+pub(crate) trait UdpLoopbackSniffer: Send {
+    async fn sniff_loopback(
+        &mut self,
+        config: &InboundSniffingConfig,
+        original: &Target,
+    ) -> Option<Sniffed>;
+}
+
+/// A loopback UDP sniffer over a flow's first datagram and replayable ingress.
+pub(crate) struct UdpIngressLoopbackSniffer<'a> {
+    pub first: &'a [u8],
+    pub ingress: &'a mut crate::udp_ingress::UdpIngress,
+    pub shutdown: &'a mut tokio::sync::watch::Receiver<bool>,
+}
+
+#[async_trait::async_trait]
+impl UdpLoopbackSniffer for UdpIngressLoopbackSniffer<'_> {
+    async fn sniff_loopback(
+        &mut self,
+        config: &InboundSniffingConfig,
+        original: &Target,
+    ) -> Option<Sniffed> {
+        crate::udp_ingress::sniff_udp_ingress(
+            config,
+            original,
+            self.first,
+            self.ingress,
+            self.shutdown,
+        )
+        .await
+    }
+}
 use zeroize::Zeroize;
 
 const QUIC_V1: u32 = 1;

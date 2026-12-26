@@ -503,11 +503,18 @@ impl TransportStream for StalledAfterFirstWriteStream {
     }
 }
 
+fn runtime_socks_inbound() -> SocksInboundSettings {
+    SocksInboundSettings {
+        udp: true,
+        ..SocksInboundSettings::default()
+    }
+}
+
 fn runtime_config_with_freedom_outbound() -> CoreConfig {
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -874,7 +881,7 @@ fn runtime_socks_config_with_vless_server(vless_addr: SocketAddr) -> CoreConfig 
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -988,7 +995,7 @@ fn runtime_socks_config_with_tls_vision_vless_domain_server(
     let mut config =
         runtime_tun_config_with_tls_vision_vless_domain_server(domain, port, server_name);
     config.inbounds[0].tag = Some("socks-in".to_owned());
-    config.inbounds[0].protocol = InboundProtocol::Socks(Default::default());
+    config.inbounds[0].protocol = InboundProtocol::Socks(runtime_socks_inbound());
     config
 }
 
@@ -996,7 +1003,7 @@ fn runtime_config_with_routed_freedom_outbound(unused_proxy_port: u16) -> CoreCo
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -1038,7 +1045,7 @@ fn runtime_config_with_domain_routed_freedom_outbound(unused_proxy_port: u16) ->
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -1112,7 +1119,7 @@ fn runtime_config_with_ip_routed_freedom_outbound(unused_proxy_port: u16) -> Cor
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -1205,7 +1212,7 @@ fn runtime_config_with_vless_server(vless_addr: SocketAddr) -> CoreConfig {
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -1255,7 +1262,7 @@ fn runtime_config_with_vless_domain_server(domain: &str, port: u16) -> CoreConfi
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -1284,7 +1291,7 @@ fn runtime_config_with_tls_vless_domain_server(
     CoreConfig {
         inbounds: vec![InboundConfig {
             tag: Some("socks-in".to_owned()),
-            protocol: InboundProtocol::Socks(Default::default()),
+            protocol: InboundProtocol::Socks(runtime_socks_inbound()),
             listen: "127.0.0.1".to_owned(),
             port: 0,
             allow_unauthenticated_lan: false,
@@ -4901,7 +4908,7 @@ async fn run_socks_udp_resolved_ip_routed_freedom_echo_scenario(strategy: Routin
         addr: echo_addr,
     };
     let mut config = runtime_config_with_ip_if_non_match_routed_freedom_outbound(
-        InboundProtocol::Socks(Default::default()),
+        InboundProtocol::Socks(runtime_socks_inbound()),
         "socks-in",
         allocate_unused_loopback_port(),
     );
@@ -6887,7 +6894,7 @@ async fn run_socks_udp_dns_outbound_direct_tcp_scenario() {
         ..DnsOutboundSettings::default()
     };
     let config = runtime_listener_config_with_dns_outbound(
-        InboundProtocol::Socks(Default::default()),
+        InboundProtocol::Socks(runtime_socks_inbound()),
         "socks-in",
         settings,
         vec![Network::Udp],
@@ -6975,7 +6982,7 @@ async fn run_socks_tcp_dns_outbound_policy_stream_scenario() {
         ..DnsOutboundSettings::default()
     };
     let config = runtime_listener_config_with_dns_outbound(
-        InboundProtocol::Socks(Default::default()),
+        InboundProtocol::Socks(runtime_socks_inbound()),
         "socks-in",
         settings,
         vec![Network::Tcp],
@@ -7082,7 +7089,7 @@ async fn run_external_dns_tag_cannot_bypass_drop_scenario() {
         ..DnsOutboundSettings::default()
     };
     let mut config = runtime_listener_config_with_dns_outbound(
-        InboundProtocol::Socks(Default::default()),
+        InboundProtocol::Socks(runtime_socks_inbound()),
         "managed-dns-tag",
         settings,
         vec![Network::Udp],
@@ -7122,7 +7129,7 @@ async fn run_core_wide_fake_dns_socks_to_http_scenario() {
     let (udp_echo_addr, udp_echo_handle) = spawn_udp_echo_server().await;
     let fake_ip_pool = IpCidr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)), 15).unwrap();
     let mut config = runtime_listener_config_with_dns_outbound(
-        InboundProtocol::Socks(Default::default()),
+        InboundProtocol::Socks(runtime_socks_inbound()),
         "socks-in",
         DnsOutboundSettings::default(),
         vec![Network::Tcp],
@@ -10605,7 +10612,7 @@ async fn run_socks_mapped_fake_ip_http_sniffing_precedence_scenario() {
     let conflicting_domain = "sniffed-b.example";
     let (echo_addr, echo_handle) = spawn_echo_server().await;
     let mut config = runtime_listener_config_with_dns_outbound(
-        InboundProtocol::Socks(Default::default()),
+        InboundProtocol::Socks(runtime_socks_inbound()),
         "socks-in",
         DnsOutboundSettings::default(),
         vec![Network::Tcp],
@@ -10770,7 +10777,7 @@ async fn run_socks_to_resolved_ip_routed_freedom_echo_scenario(strategy: Routing
         addr: echo_addr,
     };
     let mut config = runtime_config_with_ip_if_non_match_routed_freedom_outbound(
-        InboundProtocol::Socks(Default::default()),
+        InboundProtocol::Socks(runtime_socks_inbound()),
         "socks-in",
         allocate_unused_loopback_port(),
     );

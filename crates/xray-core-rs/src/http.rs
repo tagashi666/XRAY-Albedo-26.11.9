@@ -31,6 +31,7 @@ pub(crate) const HTTP_PROXY_AUTH_REQUIRED: &[u8] = b"HTTP/1.1 407 Proxy Authenti
 pub async fn serve_http_listener(
     listener: TcpListener,
     accounts: Arc<HttpInboundAccounts>,
+    allow_transparent: bool,
     inbound_tag: Option<String>,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
@@ -98,6 +99,7 @@ pub async fn serve_http_listener(
                         stream,
                         tokio::time::Instant::now() + policy.handshake,
                         &accounts,
+                        allow_transparent,
                         inbound_tag,
                         config,
                         outbound_router,
@@ -125,11 +127,12 @@ pub async fn serve_http_listener(
 /// reply, and one without the accounts' credentials gets the 407. `CONNECT`
 /// is answered before routing, so a tunnel that cannot open only closes;
 /// then it routes and sniffs as a SOCKS `CONNECT` does. Other requests with
-/// an absolute target are forwarded, each routed on its own, and the
-/// connection takes another request after a response of known length when
-/// the client sent `Proxy-Connection: keep-alive`. A request without a host
-/// gets a 400. The first request head must arrive by `deadline`, each later
-/// one within the handshake timeout of the response before it.
+/// an absolute target are forwarded, and with `allow_transparent` an
+/// origin-form request takes its host from `Host`, each routed on its own.
+/// The connection takes another request after a response of known length
+/// when the client sent `Proxy-Connection: keep-alive`. A request without a
+/// host gets a 400. The first request head must arrive by `deadline`, each
+/// later one within the handshake timeout of the response before it.
 #[expect(
     clippy::too_many_arguments,
     reason = "connection tasks receive shared runtime dependencies explicitly"
@@ -138,6 +141,7 @@ pub(crate) async fn serve_http_proxy_connection(
     mut inbound: TcpStream,
     mut deadline: tokio::time::Instant,
     accounts: &HttpInboundAccounts,
+    allow_transparent: bool,
     inbound_tag: Option<String>,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
@@ -188,7 +192,7 @@ pub(crate) async fn serve_http_proxy_connection(
             ))
             .await;
         }
-        let request = match PlainHttpRequest::new(&head) {
+        let request = match PlainHttpRequest::new_with_transparent(&head, allow_transparent) {
             Ok(request) => request,
             Err(PlainHttpError::NoHost) => {
                 let _ = inbound.write_all(HTTP_BAD_REQUEST).await;

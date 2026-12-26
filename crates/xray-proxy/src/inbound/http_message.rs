@@ -10,7 +10,7 @@ use std::fmt;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
-use xray_routing::Target;
+use xray_routing::{Network, Target, TargetAddr};
 use zeroize::Zeroizing;
 
 use super::http::{parse_authority_target, HttpParseError};
@@ -190,8 +190,11 @@ pub struct HttpRequestHead {
     pub method: String,
     pub target: String,
     pub version: (u8, u8),
-    /// Every header but `Proxy-Authorization`.
+    /// Every header but `Proxy-Authorization` and `Host`.
     pub headers: HttpHeaders,
+    /// The request's `Host` header, which Go promotes to `Request.Host` and
+    /// removes from `Header`; absent or empty is `None`.
+    pub host: Option<Vec<u8>>,
     /// The first `Proxy-Authorization` value, which is the one Go's
     /// `Header.Get` returns, wiped on drop.
     pub proxy_authorization: Option<Zeroizing<Vec<u8>>>,
@@ -224,6 +227,10 @@ pub async fn read_http_request_head<R: AsyncRead + Unpin>(
     if headers.values("Host").len() > 1 {
         return Err(HttpParseError::Malformed);
     }
+    let host = headers
+        .get("Host")
+        .filter(|host| !host.is_empty())
+        .map(<[u8]>::to_vec);
     fix_pragma_cache_control(&mut headers);
     let chunked =
         transfer_is_chunked(&mut headers, version).map_err(|()| HttpParseError::Malformed)?;
@@ -242,6 +249,7 @@ pub async fn read_http_request_head<R: AsyncRead + Unpin>(
         target: target.to_owned(),
         version,
         headers,
+        host,
         proxy_authorization: block.proxy_authorization,
         body,
     })
@@ -378,16 +386,17 @@ pub enum HttpBody {
 /// Why a plain request is not forwarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlainHttpError {
-    /// The target names no host. Xray-core answers it with a 400 unless
-    /// `allowTransparent` is on.
+    /// The request names no host and `allowTransparent` is off, so Xray-core
+    /// answers it with a 400.
     NoHost,
-    /// Go's `http.ReadRequest` refuses it, so the connection is closed.
+    /// Go's `http.ReadRequest` or `ParseHost` refuses it, so the connection
+    /// is closed without a reply.
     Malformed,
 }
 
 /// A request Xray-core's HTTP inbound forwards: not `CONNECT`, with an
-/// absolute target, its hop-by-hop headers removed, and no
-/// `Proxy-Authorization`.
+/// absolute target or an origin-form target when `allowTransparent` is on,
+/// its hop-by-hop headers removed, and no `Proxy-Authorization`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainHttpRequest {
     pub method: String,
@@ -409,22 +418,53 @@ impl PlainHttpRequest {
     /// Reads a request as Xray-core's `handlePlainHTTP` does after Go's
     /// `http.ReadRequest`: the target parsed as Go's `url.ParseRequestURI`
     /// parses it, and the hop-by-hop headers removed, with an absent
-    /// `User-Agent` kept empty so that none is sent.
+    /// `User-Agent` kept empty so that none is sent. A target without an
+    /// absolute host gets [`PlainHttpError::NoHost`].
     pub fn new(head: &HttpRequestHead) -> Result<Self, PlainHttpError> {
+        Self::new_with_transparent(head, false)
+    }
+
+    /// The same read with the inbound's `allowTransparent` setting: when it
+    /// is true a request with an origin-form target such as `GET /path`
+    /// takes its host from the `Host` header, as Go's `Request.Host` does.
+    /// An absolute target's host still wins over the header. An absent or
+    /// empty header leaves an empty domain authority, as Go's `ParseHost`
+    /// does; routing then decides its fate (freedom fails with 503, while a
+    /// blackhole can answer 403).
+    pub fn new_with_transparent(
+        head: &HttpRequestHead,
+        allow_transparent: bool,
+    ) -> Result<Self, PlainHttpError> {
         let url = RequestUrl::parse(&head.target)?;
         let mut headers = head.headers.clone();
         let body = head.body;
         let keep_alive = headers
             .get("Proxy-Connection")
             .is_some_and(|value| trim_ascii_space(value).eq_ignore_ascii_case(b"keep-alive"));
-        let host = url.host.ok_or(PlainHttpError::NoHost)?;
+        let host = match url.host {
+            Some(host) => host,
+            None if allow_transparent => match head.host.as_deref() {
+                None | Some([]) => String::new(),
+                Some(host) => std::str::from_utf8(host)
+                    .map_err(|_| PlainHttpError::Malformed)?
+                    .to_owned(),
+            },
+            None => return Err(PlainHttpError::NoHost),
+        };
         let default_port = if url.scheme.eq_ignore_ascii_case("https") {
             443
         } else {
             80
         };
-        let destination =
-            parse_authority_target(&host, default_port).map_err(|_| PlainHttpError::Malformed)?;
+        let destination = if host.is_empty() {
+            Target::new(
+                TargetAddr::Domain(String::new()),
+                default_port,
+                Network::Tcp,
+            )
+        } else {
+            parse_authority_target(&host, default_port).map_err(|_| PlainHttpError::Malformed)?
+        };
         remove_hop_by_hop_headers(&mut headers);
         if headers.get("User-Agent").is_none_or(<[u8]>::is_empty) {
             headers.set("User-Agent", b"");
